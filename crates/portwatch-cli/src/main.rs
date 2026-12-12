@@ -1,0 +1,1822 @@
+mod actions;
+mod service;
+
+use actions::LocalActionManager;
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use portwatch_core::auth::*;
+use portwatch_core::classify::{is_loopback_ip, is_tailscale_ip, strip_v6_mapped};
+use portwatch_core::config::{AgentConfig, HubConfig};
+use portwatch_core::delta::DeltaRingBuffer;
+use portwatch_core::*;
+use portwatch_hub::HubService;
+use portwatch_win::control::execute_internal_ctrl_break;
+use portwatch_win::eventlog::*;
+use portwatch_win::tailscale::detect_tailscale_ipv4_fast;
+use portwatch_win::{now_unix_ms, WinCollector, WinCollectorOptions};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+const INDEX_HTML: &str = include_str!("../../../ui/index.html");
+const STYLES_CSS: &str = include_str!("../../../ui/styles.css");
+const APP_JS: &str = include_str!("../../../ui/app.js");
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let sub = args.get(1).map(|s| s.as_str()).unwrap_or("agent");
+
+    match sub {
+        "internal-ctrl-break" => {
+            let pid: u32 = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if pid <= 4 {
+                std::process::exit(1);
+            }
+            std::process::exit(execute_internal_ctrl_break(pid));
+        }
+        "register-event-source" => {
+            let exe = std::env::current_exe().expect("failed locating current_exe");
+            match register_event_source_in_registry(&exe) {
+                Ok(()) => {
+                    println!("Registered Windows Event Log source 'PortWatch' -> {}", exe.display());
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "hub" => {
+            let (cfg_path, as_service) = parse_cli_flags(&args[2..], r"C:\ProgramData\PortWatch\hub.toml");
+            let cfg = if cfg_path.exists() {
+                HubConfig::load_from_file(&cfg_path).unwrap_or_else(|e| {
+                    eprintln!("[PortWatch Hub] Config error: {e}");
+                    std::process::exit(1);
+                })
+            } else {
+                HubConfig::default()
+            };
+
+            if as_service {
+                if let Err(e) = service::run_as_windows_service("PortWatchHub", move |shutdown_rx| {
+                    run_tokio_runtime(run_hub_server(cfg, shutdown_rx))
+                }) {
+                    eprintln!("[PortWatch Hub] Service error: {e}");
+                    std::process::exit(1);
+                }
+            } else {
+                let (tx, rx) = watch::channel(false);
+                if let Err(e) = run_tokio_runtime(async move {
+                    spawn_ctrl_c_watcher(tx);
+                    run_hub_server(cfg, rx).await
+                }) {
+                    eprintln!("[PortWatch Hub] Fatal error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "agent" | "standalone" => {
+            let start_idx = if sub == "agent" || sub == "standalone" { 2 } else { 1 };
+            let (cfg_path, as_service) =
+                parse_cli_flags(&args[start_idx..], r"C:\ProgramData\PortWatch\agent.toml");
+            let cfg = if cfg_path.exists() {
+                AgentConfig::load_from_file(&cfg_path).unwrap_or_else(|e| {
+                    eprintln!("[PortWatch Agent] Config error: {e}");
+                    std::process::exit(1);
+                })
+            } else {
+                AgentConfig::default()
+            };
+
+            if as_service {
+                if let Err(e) = service::run_as_windows_service("PortWatchAgent", move |shutdown_rx| {
+                    run_tokio_runtime(run_agent_server(cfg, shutdown_rx))
+                }) {
+                    eprintln!("[PortWatch Agent] Service error: {e}");
+                    std::process::exit(1);
+                }
+            } else {
+                let (tx, rx) = watch::channel(false);
+                if let Err(e) = run_tokio_runtime(async move {
+                    spawn_ctrl_c_watcher(tx);
+                    run_agent_server(cfg, rx).await
+                }) {
+                    eprintln!("[PortWatch Agent] Fatal error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        other => {
+            eprintln!("Unknown subcommand '{other}'. Expected: agent | hub | register-event-source");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn parse_cli_flags(args: &[String], default_cfg: &str) -> (PathBuf, bool) {
+    let mut cfg = PathBuf::from(default_cfg);
+    let mut as_service = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "-c" if i + 1 < args.len() => {
+                cfg = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--service" => {
+                as_service = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (cfg, as_service)
+}
+
+fn run_tokio_runtime<F>(fut: F) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed creating Tokio runtime: {e}"))?;
+    rt.block_on(fut)
+}
+
+fn spawn_ctrl_c_watcher(tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = tx.send(true);
+        }
+    });
+}
+
+// ============================================================================
+// Shared HTTP Helpers & Security Guards
+// ============================================================================
+
+fn json_resp(status: u16, val: Value) -> Response {
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (
+        code,
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        val.to_string(),
+    )
+        .into_response()
+}
+
+fn static_resp(content_type: &'static str, body: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn check_client_ip_allowed(peer: SocketAddr, allow_lan: bool) -> Result<String, Response> {
+    let ip_raw = peer.ip().to_string();
+    let ip = strip_v6_mapped(&ip_raw).to_string();
+    if !allow_lan && !is_loopback_ip(&ip) && !is_tailscale_ip(&ip) {
+        return Err(json_resp(
+            403,
+            json!({ "error": "Access restricted to Tailscale and localhost clients." }),
+        ));
+    }
+    Ok(ip)
+}
+
+/// The machine serving this UI, as Windows names it (e.g. "MYDESKTOP").
+fn serving_machine_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+/// Adds `viewer` to a snapshot response: which machine the browser is on, and which machine
+/// served the page, so the UI can show "you are on X, data from Y".
+/// `peer_name` is the Tailscale name for `viewer_ip`, if known.
+fn attach_viewer(
+    mut snap: serde_json::Value,
+    viewer_ip: &str,
+    peer_name: Option<String>,
+    served_role: &str,
+    host_colors: &std::collections::BTreeMap<String, String>,
+) -> serde_json::Value {
+    let served_by = serving_machine_name();
+    let name = if is_loopback_ip(viewer_ip) { Some(served_by.clone()) } else { peer_name };
+    snap["viewer"] = json!({
+        "ip": viewer_ip,
+        "name": name,
+        "servedBy": served_by,
+        "servedRole": served_role,
+        "hostColors": host_colors,
+    });
+    snap
+}
+
+fn check_static_host_guard(headers: &HeaderMap, allowed_hosts: &[String]) -> Result<(), Response> {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let Some(h) = host else {
+        return Err(json_resp(400, json!({ "error": "Missing Host header." })));
+    };
+    if !host_matches_allowlist(h, allowed_hosts) {
+        return Err(json_resp(
+            403,
+            json!({ "error": "Host header rejected (DNS-rebinding protection)." }),
+        ));
+    }
+    Ok(())
+}
+
+fn check_browser_api_guard(headers: &HeaderMap, allowed_hosts: &[String]) -> Result<(), Response> {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let ui_hdr = headers.get(HEADER_UI_GUARD).and_then(|v| v.to_str().ok());
+    verify_browser_api_security(host, origin, ui_hdr, allowed_hosts)
+        .map_err(|msg| json_resp(403, json!({ "error": msg })))
+}
+
+fn build_initial_allowed_hosts(cfg_host_id: &str, ts_ip: Option<&str>) -> Vec<String> {
+    let mut list = vec![
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+        cfg_host_id.to_ascii_lowercase(),
+    ];
+    if let Ok(cn) = std::env::var("COMPUTERNAME") {
+        list.push(cn.to_ascii_lowercase());
+    }
+    if let Some(ip) = ts_ip {
+        list.push(ip.to_string());
+    }
+    list
+}
+
+async fn bind_server_endpoints(
+    port: u16,
+    explicit_host: Option<&str>,
+    tailscale_only: bool,
+    allowed_hosts: Arc<RwLock<Vec<String>>>,
+    bound_urls: Arc<RwLock<Vec<String>>>,
+    app: Router,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let bound_set = Arc::new(Mutex::new(HashSet::<String>::new()));
+
+    let try_bind = move |host: String,
+                         app_clone: Router,
+                    mut rx: watch::Receiver<bool>,
+                    bound_set: Arc<Mutex<HashSet<String>>>,
+                    allowed_hosts: Arc<RwLock<Vec<String>>>,
+                    bound_urls: Arc<RwLock<Vec<String>>>| async move {
+        {
+            let guard = bound_set.lock().unwrap();
+            if guard.contains(&host) {
+                return true;
+            }
+        }
+        let addr_str = format!("{host}:{port}");
+        match TcpListener::bind(&addr_str).await {
+            Ok(listener) => {
+                let local_addr = listener.local_addr().unwrap();
+                let url = format!("http://{}:{}", local_addr.ip(), local_addr.port());
+                bound_set.lock().unwrap().insert(host.clone());
+                bound_urls.write().unwrap().push(url);
+                {
+                    let mut ah = allowed_hosts.write().unwrap();
+                    if !ah.iter().any(|x| x.eq_ignore_ascii_case(&host)) {
+                        ah.push(host.clone());
+                    }
+                }
+                tokio::spawn(async move {
+                    let svc = app_clone.into_make_service_with_connect_info::<SocketAddr>();
+                    let _ = axum::serve(listener, svc)
+                        .with_graceful_shutdown(async move {
+                            let _ = rx.changed().await;
+                        })
+                        .await;
+                });
+                true
+            }
+            Err(e) => {
+                eprintln!("[PortWatch] Could not bind {addr_str}: {e}");
+                false
+            }
+        }
+    };
+
+    let mut ts_bound = false;
+    if let Some(h) = explicit_host {
+        let _ = try_bind(
+            h.to_string(),
+            app.clone(),
+            shutdown_rx.clone(),
+            Arc::clone(&bound_set),
+            Arc::clone(&allowed_hosts),
+            Arc::clone(&bound_urls),
+        )
+        .await;
+        ts_bound = true;
+    } else {
+        if let Some(ts_ip) = detect_tailscale_ipv4_fast() {
+            ts_bound = try_bind(
+                ts_ip,
+                app.clone(),
+                shutdown_rx.clone(),
+                Arc::clone(&bound_set),
+                Arc::clone(&allowed_hosts),
+                Arc::clone(&bound_urls),
+            )
+            .await;
+        }
+        if !tailscale_only || !ts_bound {
+            let _ = try_bind(
+                "127.0.0.1".to_string(),
+                app.clone(),
+                shutdown_rx.clone(),
+                Arc::clone(&bound_set),
+                Arc::clone(&allowed_hosts),
+                Arc::clone(&bound_urls),
+            )
+            .await;
+        }
+    }
+
+    if bound_urls.read().unwrap().is_empty() {
+        return Err(format!("Failed binding any listener on port {port}"));
+    }
+
+    // Bootup resilience watcher: if Tailscale came up after Windows booted PortWatch, attach listener dynamically
+    if explicit_host.is_none() && !ts_bound {
+        let app_bg = app.clone();
+        let rx_bg = shutdown_rx.clone();
+        let bs_bg = Arc::clone(&bound_set);
+        let ah_bg = Arc::clone(&allowed_hosts);
+        let bu_bg = Arc::clone(&bound_urls);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                if *rx_bg.borrow() {
+                    break;
+                }
+                if let Some(ts_ip) = detect_tailscale_ipv4_fast() {
+                    if try_bind(
+                        ts_ip.clone(),
+                        app_bg.clone(),
+                        rx_bg.clone(),
+                        Arc::clone(&bs_bg),
+                        Arc::clone(&ah_bg),
+                        Arc::clone(&bu_bg),
+                    )
+                    .await
+                    {
+                        println!("[PortWatch] Tailscale interface came online — bound http://{ts_ip}:{port}");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    let _ = shutdown_rx.changed().await;
+    Ok(())
+}
+
+// ============================================================================
+// AGENT / DROP-IN SERVER (monitored machine, :9422)
+// ============================================================================
+
+struct AgentAppState {
+    cfg: AgentConfig,
+    boot_id: String,
+    collector: Mutex<WinCollector>,
+    latest_snapshot: RwLock<Snapshot>,
+    local_deltas: Mutex<VecDeque<DeltaEvent>>,
+    push_ring: Mutex<DeltaRingBuffer>,
+    actions: LocalActionManager,
+    replay_verifier: ReplayVerifier,
+    allowed_hosts: Arc<RwLock<Vec<String>>>,
+    bound_urls: Arc<RwLock<Vec<String>>>,
+    hub_connected: AtomicBool,
+    last_ui_poll_ms: AtomicI64,
+    /// One pooled HTTP client for hub pushes, so the connection is kept alive between
+    /// pushes instead of a new TCP connection (and TIME_WAIT socket) every poll.
+    hub_client: ureq::Agent,
+}
+
+/// Longest gap between full snapshots pushed to the hub while nothing changed and no hub
+/// UI is watching. Events, heartbeats and the change hash still go every poll.
+const FULL_SNAPSHOT_MAX_GAP_MS: i64 = 60_000;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotQuery {
+    refresh: Option<String>,
+    host: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EventsQuery {
+    host: Option<String>,
+    event_type: Option<String>,
+    search: Option<String>,
+}
+
+async fn run_agent_server(
+    cfg: AgentConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut collector = WinCollector::new(WinCollectorOptions {
+        host_id: cfg.host_id.clone(),
+        mode: "agent".to_string(),
+        poll_interval_ms: cfg.poll_ms,
+        watched_processes: cfg.watched_processes.clone(),
+        enable_etw: cfg.enable_etw,
+    });
+
+    let (initial_snap, _) = collector.collect(false);
+    let ts_ip = initial_snap.meta.tailscale_ip.clone();
+    let allowed_hosts = Arc::new(RwLock::new(build_initial_allowed_hosts(
+        &cfg.host_id,
+        ts_ip.as_deref(),
+    )));
+    if let Some(ref ts_self) = initial_snap.meta.tailscale_self {
+        if !ts_self.dns_name.is_empty() {
+            allowed_hosts
+                .write()
+                .unwrap()
+                .push(ts_self.dns_name.to_ascii_lowercase());
+        }
+    }
+
+    let bound_urls = Arc::new(RwLock::new(Vec::new()));
+    let boot_id = generate_hex_token(8);
+
+    if cfg.enable_event_log {
+        let _ = write_windows_event(
+            "info",
+            EVENT_ID_SERVICE_LIFECYCLE,
+            &format!(
+                "PortWatch v2 Agent starting on {} (port {}, collector={}, hub={})",
+                cfg.host_id,
+                cfg.bind_port,
+                collector.collector_label(),
+                cfg.hub_url.as_deref().unwrap_or("none/standalone")
+            ),
+        );
+    }
+
+    let state = Arc::new(AgentAppState {
+        actions: LocalActionManager::new(cfg.host_id.clone(), cfg.enable_event_log),
+        cfg: cfg.clone(),
+        boot_id,
+        collector: Mutex::new(collector),
+        latest_snapshot: RwLock::new(initial_snap),
+        local_deltas: Mutex::new(VecDeque::with_capacity(256)),
+        push_ring: Mutex::new(DeltaRingBuffer::new(2000)),
+        replay_verifier: ReplayVerifier::new(60, 2048),
+        allowed_hosts: Arc::clone(&allowed_hosts),
+        bound_urls: Arc::clone(&bound_urls),
+        hub_connected: AtomicBool::new(false),
+        last_ui_poll_ms: AtomicI64::new(now_unix_ms()),
+        hub_client: ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(4))
+            .max_idle_connections(1)
+            .build(),
+    });
+
+    // Background telemetry + Hub push loop
+    let bg_state = Arc::clone(&state);
+    let mut bg_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let poll_dur = Duration::from_millis(bg_state.cfg.poll_ms.max(1000));
+        let mut ticker = tokio::time::interval(poll_dur);
+        let mut force_full_next = true; // full snapshot on the very first push
+        let mut hub_watching = false;
+        let mut last_full_ms: i64 = 0;
+        let mut last_full_hash = String::new();
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = bg_shutdown.changed() => { break; }
+            }
+
+            let now_ms = now_unix_ms();
+            let has_hub = bg_state
+                .cfg
+                .hub_url
+                .as_ref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let ui_recent = now_ms - bg_state.last_ui_poll_ms.load(Ordering::Relaxed) <= 15_000;
+
+            // Idle-sleep optimization: 0% CPU when standalone and no browser is viewing
+            if !has_hub && !ui_recent {
+                continue;
+            }
+
+            let (snap, deltas) = {
+                let mut col = bg_state.collector.lock().unwrap();
+                col.collect(bg_state.hub_connected.load(Ordering::Relaxed))
+            };
+
+            if !deltas.is_empty() {
+                {
+                    let mut loc = bg_state.local_deltas.lock().unwrap();
+                    for d in deltas.iter().cloned() {
+                        if loc.len() >= 250 {
+                            loc.pop_back();
+                        }
+                        loc.push_front(d);
+                    }
+                }
+                if has_hub {
+                    bg_state.push_ring.lock().unwrap().push_all(deltas);
+                }
+            }
+
+            let seq = snap
+                .meta
+                .ts as u64;
+            *bg_state.latest_snapshot.write().unwrap() = snap.clone();
+
+            if let Some(ref hub_url) = bg_state.cfg.hub_url {
+                let hub_url = hub_url.trim().to_string();
+                if !hub_url.is_empty() && !bg_state.cfg.shared_secret.is_empty() {
+                    // Full snapshot only when it carries news: first push / hub asked, the
+                    // change hash moved, a hub UI is watching this host, or the 60 s refresh.
+                    let include_full = force_full_next
+                        || hub_watching
+                        || snap.snapshot_hash != last_full_hash
+                        || now_ms - last_full_ms >= FULL_SNAPSHOT_MAX_GAP_MS;
+                    if include_full {
+                        last_full_ms = now_ms;
+                        last_full_hash = snap.snapshot_hash.clone();
+                    }
+
+                    let batch = bg_state.push_ring.lock().unwrap().pending(200);
+                    let max_batch_seq = batch.last().map(|d| d.seq).unwrap_or(seq);
+                    let payload = IngestPayload {
+                        host_id: bg_state.cfg.host_id.clone(),
+                        hostname: snap.meta.hostname.clone(),
+                        boot_id: bg_state.boot_id.clone(),
+                        seq: max_batch_seq,
+                        tailscale_ip: snap.meta.tailscale_ip.clone(),
+                        agent_port: bg_state.cfg.bind_port,
+                        os_info: snap.meta.platform.clone(),
+                        collector_mode: snap.meta.collector_source.clone(),
+                        self_mem_mb: snap.meta.self_mem_mb,
+                        snapshot_hash: snap.snapshot_hash.clone(),
+                        deltas: batch,
+                        full_snapshot: if include_full { Some(snap) } else { None },
+                    };
+
+                    let secret = bg_state.cfg.shared_secret.clone();
+                    let client = bg_state.hub_client.clone();
+                    let push_res = tokio::task::spawn_blocking(move || {
+                        push_ingest_to_hub(&client, &hub_url, &secret, &payload)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r);
+
+                    match push_res {
+                        Some(ack) if ack.ok => {
+                            bg_state.hub_connected.store(true, Ordering::Relaxed);
+                            bg_state.push_ring.lock().unwrap().ack_up_to(ack.ack_seq);
+                            force_full_next = ack.need_full_snapshot;
+                            hub_watching = ack.ui_watching;
+                        }
+                        _ => {
+                            bg_state.hub_connected.store(false, Ordering::Relaxed);
+                            force_full_next = true;
+                            hub_watching = false;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let app = Router::new()
+        .route("/", get(agent_index))
+        .route("/index.html", get(agent_index))
+        .route("/styles.css", get(agent_css))
+        .route("/app.js", get(agent_js))
+        .route("/api/health", get(agent_health))
+        .route("/api/snapshot", get(agent_snapshot))
+        .route("/api/events", get(agent_events))
+        .route("/api/alerts", get(agent_alerts))
+        .route("/api/audit", get(agent_audit))
+        .route("/api/actions/challenge", post(agent_ui_challenge))
+        .route("/api/actions/execute", post(agent_ui_execute))
+        .route("/api/internal/actions/challenge", post(agent_internal_challenge))
+        .route("/api/internal/actions/execute", post(agent_internal_execute))
+        .with_state(Arc::clone(&state));
+
+    println!(
+        "[PortWatch v2 Agent] PID {} listening on port {} (Tailscale + Localhost, 0 RTX VRAM)",
+        std::process::id(),
+        cfg.bind_port
+    );
+
+    bind_server_endpoints(
+        cfg.bind_port,
+        cfg.bind_host.as_deref(),
+        cfg.tailscale_only,
+        allowed_hosts,
+        bound_urls,
+        app,
+        shutdown_rx,
+    )
+    .await
+}
+
+fn push_ingest_to_hub(
+    client: &ureq::Agent,
+    hub_base_url: &str,
+    secret: &str,
+    payload: &IngestPayload,
+) -> Option<IngestAck> {
+    let path = "/api/internal/ingest";
+    let url = format!("{}{}", hub_base_url.trim_end_matches('/'), path);
+    let body = serde_json::to_vec(payload).ok()?;
+    let ts_sec = now_unix_ms() / 1000;
+    let nonce = generate_hex_token(12);
+    let sig = sign_hmac_request(secret, "POST", path, ts_sec, &nonce, &body);
+
+    let resp = client
+        .post(&url)
+        .set("Content-Type", "application/json")
+        .set(HEADER_PW_TS, &ts_sec.to_string())
+        .set(HEADER_PW_NONCE, &nonce)
+        .set(HEADER_PW_SIG, &sig)
+        .send_bytes(&body)
+        .ok()?;
+    resp.into_json::<IngestAck>().ok()
+}
+
+async fn agent_index(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<AgentAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_static_host_guard(&headers, &allowed) {
+        return r;
+    }
+    static_resp("text/html; charset=utf-8", INDEX_HTML)
+}
+
+async fn agent_css(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<AgentAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_static_host_guard(&headers, &allowed) {
+        return r;
+    }
+    static_resp("text/css; charset=utf-8", STYLES_CSS)
+}
+
+async fn agent_js(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<AgentAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_static_host_guard(&headers, &allowed) {
+        return r;
+    }
+    static_resp("application/javascript; charset=utf-8", APP_JS)
+}
+
+async fn agent_health(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<AgentAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    let snap = st.latest_snapshot.read().unwrap();
+    let urls = st.bound_urls.read().unwrap().clone();
+    json_resp(
+        200,
+        json!({
+            "ok": true,
+            "service": "PortWatch",
+            "version": "2.2.0",
+            "mode": "agent",
+            "hostId": st.cfg.host_id,
+            "pid": std::process::id(),
+            "memMb": snap.meta.self_mem_mb,
+            "collectorSource": snap.meta.collector_source,
+            "etwActive": snap.meta.etw_active,
+            "hubConnected": st.hub_connected.load(Ordering::Relaxed),
+            "tailscaleIp": snap.meta.tailscale_ip,
+            "boundEndpoints": urls,
+            "gpuImpact": "none (native Rust CPU-only)"
+        }),
+    )
+}
+
+async fn agent_snapshot(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<AgentAppState>>,
+    headers: HeaderMap,
+    Query(q): Query<SnapshotQuery>,
+) -> Response {
+    let viewer_ip = match check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        Ok(ip) => ip,
+        Err(r) => return r,
+    };
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    st.last_ui_poll_ms.store(now_unix_ms(), Ordering::Relaxed);
+    let peer_name = st.collector.lock().unwrap().peer_name_for_ip(&viewer_ip);
+    let respond = |snap: &Snapshot| {
+        json_resp(200, attach_viewer(serde_json::to_value(snap).unwrap(), &viewer_ip, peer_name.clone(), "agent", &st.cfg.host_colors))
+    };
+
+    if q.refresh.as_deref() == Some("1") {
+        let hub_ok = st.hub_connected.load(Ordering::Relaxed);
+        let (snap, deltas) = st.collector.lock().unwrap().collect(hub_ok);
+        if !deltas.is_empty() {
+            let mut loc = st.local_deltas.lock().unwrap();
+            for d in deltas.iter().cloned() {
+                if loc.len() >= 250 {
+                    loc.pop_back();
+                }
+                loc.push_front(d);
+            }
+            if st.cfg.hub_url.is_some() {
+                st.push_ring.lock().unwrap().push_all(deltas);
+            }
+        }
+        *st.latest_snapshot.write().unwrap() = snap.clone();
+        return respond(&snap);
+    }
+
+    let snap = st.latest_snapshot.read().unwrap().clone();
+    respond(&snap)
+}
+
+async fn agent_events(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<AgentAppState>>,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    let search_low = q.search.unwrap_or_default().to_ascii_lowercase();
+    let list: Vec<DeltaEvent> = st
+        .local_deltas
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            q.event_type
+                .as_ref()
+                .filter(|t| !t.is_empty())
+                .map(|t| &e.event_type == t)
+                .unwrap_or(true)
+                && (search_low.is_empty()
+                    || e.summary.to_ascii_lowercase().contains(&search_low))
+        })
+        .cloned()
+        .collect();
+    json_resp(200, json!({ "events": list }))
+}
+
+async fn agent_alerts(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<AgentAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    json_resp(200, json!({ "alerts": [], "unackedCount": 0 }))
+}
+
+async fn agent_audit(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<AgentAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    json_resp(200, json!({ "entries": st.actions.list_local_audit() }))
+}
+
+async fn agent_ui_challenge(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<AgentAppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChallengeRequest>,
+) -> Response {
+    let client_ip = match check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        Ok(ip) => ip,
+        Err(r) => return r,
+    };
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    let hub_ok = st.hub_connected.load(Ordering::Relaxed);
+    let mut col = st.collector.lock().unwrap();
+    match st.actions.issue_challenge(&mut col, hub_ok, &client_ip, &req) {
+        Ok((resp, _)) => json_resp(200, serde_json::to_value(resp).unwrap()),
+        Err((code, msg, _)) => json_resp(code, json!({ "error": msg })),
+    }
+}
+
+async fn agent_ui_execute(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<AgentAppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ExecuteRequest>,
+) -> Response {
+    let client_ip = match check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        Ok(ip) => ip,
+        Err(r) => return r,
+    };
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    let hub_ok = st.hub_connected.load(Ordering::Relaxed);
+    let res = {
+        let mut col = st.collector.lock().unwrap();
+        st.actions.execute_challenge(&mut col, hub_ok, &client_ip, &req)
+    };
+    match res {
+        Ok((exec_resp, _, deltas)) => {
+            if let Some(ref snap) = exec_resp.snapshot {
+                *st.latest_snapshot.write().unwrap() = snap.clone();
+            }
+            if !deltas.is_empty() && st.cfg.hub_url.is_some() {
+                st.push_ring.lock().unwrap().push_all(deltas);
+            }
+            json_resp(200, serde_json::to_value(exec_resp).unwrap())
+        }
+        Err((code, msg, _)) => json_resp(code, json!({ "ok": false, "error": msg })),
+    }
+}
+
+fn verify_agent_internal_hmac(
+    st: &AgentAppState,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<String, Response> {
+    let ts = headers
+        .get(HEADER_PW_TS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let nonce = headers
+        .get(HEADER_PW_NONCE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let sig = headers
+        .get(HEADER_PW_SIG)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let now_sec = now_unix_ms() / 1000;
+    st.replay_verifier
+        .verify(&st.cfg.shared_secret, method.as_str(), path, ts, nonce, sig, body, now_sec)
+        .map_err(|msg| json_resp(401, json!({ "error": msg })))?;
+
+    let viewer_ip = headers
+        .get("x-pw-viewer-ip")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("hub")
+        .to_string();
+    Ok(viewer_ip)
+}
+
+async fn agent_internal_challenge(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<AgentAppState>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let viewer_ip = match verify_agent_internal_hmac(
+        &st,
+        &method,
+        "/api/internal/actions/challenge",
+        &headers,
+        &body,
+    ) {
+        Ok(ip) => ip,
+        Err(r) => return r,
+    };
+    let Ok(req) = serde_json::from_slice::<ChallengeRequest>(&body) else {
+        return json_resp(400, json!({ "error": "Invalid JSON body" }));
+    };
+    let hub_ok = st.hub_connected.load(Ordering::Relaxed);
+    let mut col = st.collector.lock().unwrap();
+    match st.actions.issue_challenge(&mut col, hub_ok, &viewer_ip, &req) {
+        Ok((resp, _)) => json_resp(200, serde_json::to_value(resp).unwrap()),
+        Err((code, msg, _)) => json_resp(code, json!({ "error": msg })),
+    }
+}
+
+async fn agent_internal_execute(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<AgentAppState>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let viewer_ip = match verify_agent_internal_hmac(
+        &st,
+        &method,
+        "/api/internal/actions/execute",
+        &headers,
+        &body,
+    ) {
+        Ok(ip) => ip,
+        Err(r) => return r,
+    };
+    let Ok(req) = serde_json::from_slice::<ExecuteRequest>(&body) else {
+        return json_resp(400, json!({ "error": "Invalid JSON body" }));
+    };
+    let hub_ok = st.hub_connected.load(Ordering::Relaxed);
+    let res = {
+        let mut col = st.collector.lock().unwrap();
+        st.actions.execute_challenge(&mut col, hub_ok, &viewer_ip, &req)
+    };
+    match res {
+        Ok((exec_resp, _, deltas)) => {
+            if let Some(ref snap) = exec_resp.snapshot {
+                *st.latest_snapshot.write().unwrap() = snap.clone();
+            }
+            if !deltas.is_empty() && st.cfg.hub_url.is_some() {
+                st.push_ring.lock().unwrap().push_all(deltas);
+            }
+            json_resp(200, serde_json::to_value(exec_resp).unwrap())
+        }
+        Err((code, msg, _)) => json_resp(code, json!({ "ok": false, "error": msg })),
+    }
+}
+
+// ============================================================================
+// HUB SERVER (central machine, :9430)
+// ============================================================================
+
+struct HubAppState {
+    cfg: HubConfig,
+    hub: Arc<HubService>,
+    local_collector: Mutex<WinCollector>,
+    local_actions: LocalActionManager,
+    allowed_hosts: Arc<RwLock<Vec<String>>>,
+    bound_urls: Arc<RwLock<Vec<String>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostQuery {
+    host: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AckAlertBody {
+    id: Option<i64>,
+    all: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrustPortBody {
+    host_id: String,
+    port: u16,
+    process_name: String,
+}
+
+async fn run_hub_server(
+    cfg: HubConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let hub = Arc::new(HubService::new(
+        cfg.host_id.clone(),
+        Path::new(&cfg.db_path),
+        cfg.shared_secret.clone(),
+        cfg.heartbeat_timeout_sec,
+        cfg.auto_trust_initial_ports,
+        &cfg.watched_processes,
+        cfg.enable_event_log,
+    )?);
+
+    let mut local_collector = WinCollector::new(WinCollectorOptions {
+        host_id: cfg.host_id.clone(),
+        mode: "hub".to_string(),
+        poll_interval_ms: cfg.poll_ms,
+        watched_processes: cfg.watched_processes.clone(),
+        enable_etw: cfg.enable_etw,
+    });
+
+    let (initial_snap, initial_deltas) = local_collector.collect(true);
+    let ts_ip = initial_snap.meta.tailscale_ip.clone();
+    let allowed_hosts = Arc::new(RwLock::new(build_initial_allowed_hosts(
+        &cfg.host_id,
+        ts_ip.as_deref(),
+    )));
+    if let Some(ref ts_self) = initial_snap.meta.tailscale_self {
+        if !ts_self.dns_name.is_empty() {
+            allowed_hosts
+                .write()
+                .unwrap()
+                .push(ts_self.dns_name.to_ascii_lowercase());
+        }
+    }
+    hub.ingest_local(initial_snap, initial_deltas);
+
+    if cfg.enable_event_log {
+        let _ = write_windows_event(
+            "info",
+            EVENT_ID_SERVICE_LIFECYCLE,
+            &format!(
+                "PortWatch v2 Hub starting on {} (port {}, db={})",
+                cfg.host_id, cfg.bind_port, cfg.db_path
+            ),
+        );
+    }
+
+    let bound_urls = Arc::new(RwLock::new(Vec::new()));
+    let state = Arc::new(HubAppState {
+        local_actions: LocalActionManager::new(cfg.host_id.clone(), cfg.enable_event_log),
+        cfg: cfg.clone(),
+        hub: Arc::clone(&hub),
+        local_collector: Mutex::new(local_collector),
+        allowed_hosts: Arc::clone(&allowed_hosts),
+        bound_urls: Arc::clone(&bound_urls),
+    });
+
+    // Background local collector + heartbeat monitor + daily DB retention
+    let bg_state = Arc::clone(&state);
+    let mut bg_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(bg_state.cfg.poll_ms.max(1000)));
+        let mut ticks: u64 = 0;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = bg_shutdown.changed() => { break; }
+            }
+            ticks += 1;
+            let (snap, deltas) = bg_state.local_collector.lock().unwrap().collect(true);
+            bg_state.hub.ingest_local(snap, deltas);
+            bg_state.hub.check_heartbeats();
+
+            if ticks % 1200 == 0 {
+                let _ = bg_state
+                    .hub
+                    .db
+                    .prune_older_than_days(bg_state.cfg.retention_days, now_unix_ms());
+            }
+        }
+    });
+
+    let app = Router::new()
+        .route("/", get(hub_index))
+        .route("/index.html", get(hub_index))
+        .route("/styles.css", get(hub_css))
+        .route("/app.js", get(hub_js))
+        .route("/api/health", get(hub_health))
+        .route("/api/hosts", get(hub_hosts))
+        .route("/api/snapshot", get(hub_snapshot))
+        .route("/api/events", get(hub_events))
+        .route("/api/alerts", get(hub_alerts))
+        .route("/api/alerts/ack", post(hub_ack_alert))
+        .route("/api/baseline/trust", post(hub_trust_port))
+        .route("/api/audit", get(hub_audit))
+        .route("/api/actions/challenge", post(hub_challenge))
+        .route("/api/actions/execute", post(hub_execute))
+        .route("/api/internal/ingest", post(hub_internal_ingest))
+        .with_state(Arc::clone(&state));
+
+    println!(
+        "[PortWatch v2 Hub] PID {} listening on port {} (DB: {})",
+        std::process::id(),
+        cfg.bind_port,
+        cfg.db_path
+    );
+
+    bind_server_endpoints(
+        cfg.bind_port,
+        cfg.bind_host.as_deref(),
+        cfg.tailscale_only,
+        allowed_hosts,
+        bound_urls,
+        app,
+        shutdown_rx,
+    )
+    .await
+}
+
+async fn hub_index(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_static_host_guard(&headers, &allowed) {
+        return r;
+    }
+    static_resp("text/html; charset=utf-8", INDEX_HTML)
+}
+
+async fn hub_css(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_static_host_guard(&headers, &allowed) {
+        return r;
+    }
+    static_resp("text/css; charset=utf-8", STYLES_CSS)
+}
+
+async fn hub_js(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_static_host_guard(&headers, &allowed) {
+        return r;
+    }
+    static_resp("application/javascript; charset=utf-8", APP_JS)
+}
+
+async fn hub_health(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    let hosts = st.hub.list_hosts();
+    let urls = st.bound_urls.read().unwrap().clone();
+    json_resp(
+        200,
+        json!({
+            "ok": true,
+            "service": "PortWatch",
+            "version": "2.2.0",
+            "mode": "hub",
+            "hostId": st.cfg.host_id,
+            "pid": std::process::id(),
+            "enrolledHosts": hosts.len(),
+            "unackedAlerts": st.hub.db.unacked_alert_count(),
+            "boundEndpoints": urls,
+        }),
+    )
+}
+
+async fn hub_hosts(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    json_resp(
+        200,
+        json!({
+            "hosts": st.hub.list_hosts(),
+            "unackedAlerts": st.hub.db.unacked_alert_count(),
+        }),
+    )
+}
+
+async fn hub_snapshot(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(q): Query<SnapshotQuery>,
+) -> Response {
+    let viewer_ip = match check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        Ok(ip) => ip,
+        Err(r) => return r,
+    };
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+
+    if q.refresh.as_deref() == Some("1")
+        && (q.host.is_none() || q.host.as_deref() == Some(st.cfg.host_id.as_str()))
+    {
+        let (snap, deltas) = st.local_collector.lock().unwrap().collect(true);
+        st.hub.ingest_local(snap, deltas);
+    }
+    let peer_name = st.local_collector.lock().unwrap().peer_name_for_ip(&viewer_ip);
+
+    let snap_opt = st.hub.get_host_snapshot(q.host.as_deref());
+    if let Some(ref s) = snap_opt {
+        st.hub.note_ui_view(&s.meta.host_id);
+    }
+    match snap_opt {
+        Some(snap) => json_resp(
+            200,
+            attach_viewer(serde_json::to_value(snap).unwrap(), &viewer_ip, peer_name, "hub", &st.cfg.host_colors),
+        ),
+        None => json_resp(404, json!({ "error": "Requested host snapshot not available yet." })),
+    }
+}
+
+async fn hub_events(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    let host_f = q.host.as_deref().filter(|s| !s.is_empty());
+    let type_f = q.event_type.as_deref().filter(|s| !s.is_empty());
+    let search_f = q.search.as_deref().filter(|s| !s.is_empty());
+    let events = st
+        .hub
+        .db
+        .list_deltas(host_f, type_f, search_f, 200)
+        .unwrap_or_default();
+    json_resp(200, json!({ "events": events }))
+}
+
+async fn hub_alerts(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    let alerts = st.hub.db.list_alerts(false, 150).unwrap_or_default();
+    let unacked = st.hub.db.unacked_alert_count();
+    json_resp(200, json!({ "alerts": alerts, "unackedCount": unacked }))
+}
+
+async fn hub_ack_alert(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Json(body): Json<AckAlertBody>,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    if body.all == Some(true) {
+        let _ = st.hub.db.acknowledge_all_alerts();
+    } else if let Some(id) = body.id {
+        let _ = st.hub.db.acknowledge_alert(id);
+    }
+    json_resp(200, json!({ "ok": true, "unackedCount": st.hub.db.unacked_alert_count() }))
+}
+
+async fn hub_trust_port(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Json(body): Json<TrustPortBody>,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    match st
+        .hub
+        .db
+        .trust_port(&body.host_id, body.port, &body.process_name, now_unix_ms())
+    {
+        Ok(()) => json_resp(200, json!({ "ok": true })),
+        Err(e) => json_resp(500, json!({ "error": e })),
+    }
+}
+
+async fn hub_audit(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HostQuery>,
+) -> Response {
+    if let Err(r) = check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        return r;
+    }
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+    let entries = st
+        .hub
+        .db
+        .list_audit(q.host.as_deref().filter(|s| !s.is_empty()), 200)
+        .unwrap_or_default();
+    json_resp(200, json!({ "entries": entries }))
+}
+
+async fn hub_challenge(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HostQuery>,
+    Json(req): Json<ChallengeRequest>,
+) -> Response {
+    let viewer_ip = match check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        Ok(ip) => ip,
+        Err(r) => return r,
+    };
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+
+    let target_host = q
+        .host
+        .unwrap_or_else(|| st.cfg.host_id.clone());
+
+    if target_host.eq_ignore_ascii_case(&st.cfg.host_id) {
+        let mut col = st.local_collector.lock().unwrap();
+        match st.local_actions.issue_challenge(&mut col, true, &viewer_ip, &req) {
+            Ok((resp, aud)) => {
+                let _ = st.hub.db.insert_audit(&aud);
+                json_resp(200, serde_json::to_value(resp).unwrap())
+            }
+            Err((code, msg, aud_opt)) => {
+                if let Some(aud) = aud_opt {
+                    let _ = st.hub.db.insert_audit(&aud);
+                }
+                json_resp(code, json!({ "error": msg }))
+            }
+        }
+    } else {
+        let Some(agent_url) = st.hub.get_remote_agent_url(&target_host) else {
+            return json_resp(404, json!({ "error": format!("Remote host '{target_host}' is not connected.") }));
+        };
+        let hub_clone = Arc::clone(&st.hub);
+        let viewer_clone = viewer_ip.clone();
+        let req_clone = req.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            hub_clone.proxy_challenge_to_agent(&agent_url, &viewer_clone, &req_clone)
+        })
+        .await
+        .unwrap();
+
+        match res {
+            Ok(resp) => {
+                let _ = st.hub.db.insert_audit(&AuditEntry {
+                    id: generate_hex_token(6),
+                    ts: now_unix_ms(),
+                    host_id: target_host,
+                    client_ip: viewer_ip,
+                    event_type: "challenge-issued".to_string(),
+                    action: Some(resp.action.clone()),
+                    pid: Some(resp.target.pid),
+                    process_name: Some(resp.target.process_name.clone()),
+                    ports: resp.target.ports.iter().map(|p| p.port).collect(),
+                    ok: None,
+                    detail: "Remote challenge issued via Hub".to_string(),
+                });
+                json_resp(200, serde_json::to_value(resp).unwrap())
+            }
+            Err((code, msg)) => json_resp(code, json!({ "error": msg })),
+        }
+    }
+}
+
+async fn hub_execute(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HostQuery>,
+    Json(req): Json<ExecuteRequest>,
+) -> Response {
+    let viewer_ip = match check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        Ok(ip) => ip,
+        Err(r) => return r,
+    };
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    if let Err(r) = check_browser_api_guard(&headers, &allowed) {
+        return r;
+    }
+
+    let target_host = q
+        .host
+        .unwrap_or_else(|| st.cfg.host_id.clone());
+
+    if target_host.eq_ignore_ascii_case(&st.cfg.host_id) {
+        let res = {
+            let mut col = st.local_collector.lock().unwrap();
+            st.local_actions.execute_challenge(&mut col, true, &viewer_ip, &req)
+        };
+        match res {
+            Ok((exec_resp, aud, deltas)) => {
+                let _ = st.hub.db.insert_audit(&aud);
+                if let Some(ref snap) = exec_resp.snapshot {
+                    st.hub.ingest_local(snap.clone(), deltas);
+                }
+                json_resp(200, serde_json::to_value(exec_resp).unwrap())
+            }
+            Err((code, msg, aud_opt)) => {
+                if let Some(aud) = aud_opt {
+                    let _ = st.hub.db.insert_audit(&aud);
+                }
+                json_resp(code, json!({ "ok": false, "error": msg }))
+            }
+        }
+    } else {
+        let Some(agent_url) = st.hub.get_remote_agent_url(&target_host) else {
+            return json_resp(404, json!({ "error": format!("Remote host '{target_host}' is not connected.") }));
+        };
+        let hub_clone = Arc::clone(&st.hub);
+        let target_clone = target_host.clone();
+        let viewer_clone = viewer_ip.clone();
+        let req_clone = req.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            hub_clone.proxy_execute_to_agent(&target_clone, &agent_url, &viewer_clone, &req_clone)
+        })
+        .await
+        .unwrap();
+
+        match res {
+            Ok(exec_resp) => {
+                let _ = st.hub.db.insert_audit(&AuditEntry {
+                    id: generate_hex_token(6),
+                    ts: now_unix_ms(),
+                    host_id: target_host.clone(),
+                    client_ip: viewer_ip.clone(),
+                    event_type: "action-executed".to_string(),
+                    action: Some(exec_resp.action.clone()),
+                    pid: Some(exec_resp.pid),
+                    process_name: Some(exec_resp.process_name.clone()),
+                    ports: vec![],
+                    ok: Some(exec_resp.ok),
+                    detail: exec_resp.message.clone(),
+                });
+                let _ = st.hub.alerts.emit_alert(
+                    &st.hub.db,
+                    now_unix_ms(),
+                    &target_host,
+                    "process_killed",
+                    "info",
+                    None,
+                    Some(&exec_resp.process_name),
+                    &format!(
+                        "[{}] Process {} (PID {}) terminated via Hub by {}",
+                        target_host, exec_resp.process_name, exec_resp.pid, viewer_ip
+                    ),
+                    &exec_resp.message,
+                );
+                json_resp(200, serde_json::to_value(exec_resp).unwrap())
+            }
+            Err((code, msg)) => json_resp(code, json!({ "ok": false, "error": msg })),
+        }
+    }
+}
+
+async fn hub_internal_ingest(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let peer_ip = match check_client_ip_allowed(peer, st.cfg.allow_lan) {
+        Ok(ip) => ip,
+        Err(r) => return r,
+    };
+
+    let ts = headers
+        .get(HEADER_PW_TS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let nonce = headers
+        .get(HEADER_PW_NONCE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let sig = headers
+        .get(HEADER_PW_SIG)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let now_sec = now_unix_ms() / 1000;
+
+    if let Err(msg) = st.hub.replay_verifier.verify(
+        &st.cfg.shared_secret,
+        method.as_str(),
+        "/api/internal/ingest",
+        ts,
+        nonce,
+        sig,
+        &body,
+        now_sec,
+    ) {
+        return json_resp(401, json!({ "error": msg }));
+    }
+
+    let Ok(payload) = serde_json::from_slice::<IngestPayload>(&body) else {
+        return json_resp(400, json!({ "error": "Malformed IngestPayload JSON" }));
+    };
+
+    let ack = st.hub.ingest_remote(payload, &peer_ip);
+    json_resp(200, serde_json::to_value(ack).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn end_to_end_hub_agent_sync_security_and_proxied_double_verification() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let secret = "e2e-shared-hmac-secret-0123456789abcdef".to_string();
+            let temp_db = std::env::temp_dir().join(format!("pw_e2e_{}.db", generate_hex_token(6)));
+
+            // Bind ephemeral ports for Hub and Agent
+            let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hub_port = hub_listener.local_addr().unwrap().port();
+            let agent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let agent_port = agent_listener.local_addr().unwrap().port();
+            drop(hub_listener);
+            drop(agent_listener);
+
+            let hub_cfg = HubConfig {
+                host_id: "TestHub".into(),
+                bind_port: hub_port,
+                bind_host: Some("127.0.0.1".into()),
+                tailscale_only: false,
+                allow_lan: false,
+                poll_ms: 1000,
+                db_path: temp_db.to_string_lossy().to_string(),
+                retention_days: 7,
+                shared_secret: secret.clone(),
+                heartbeat_timeout_sec: 30,
+                auto_trust_initial_ports: true,
+                watched_processes: vec!["llama.exe".into()],
+                enable_etw: false,
+                enable_event_log: false,
+                host_colors: Default::default(),
+            };
+
+            let agent_cfg = AgentConfig {
+                host_id: "TestAgent".into(),
+                bind_port: agent_port,
+                bind_host: Some("127.0.0.1".into()),
+                tailscale_only: false,
+                allow_lan: false,
+                poll_ms: 1000,
+                hub_url: Some(format!("http://127.0.0.1:{hub_port}")),
+                shared_secret: secret.clone(),
+                watched_processes: vec!["llama.exe".into()],
+                enable_etw: false,
+                enable_event_log: false,
+                host_colors: Default::default(),
+            };
+
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let rx_hub = shutdown_rx.clone();
+            let rx_agent = shutdown_rx.clone();
+
+            tokio::spawn(async move {
+                let _ = run_hub_server(hub_cfg, rx_hub).await;
+            });
+            tokio::spawn(async move {
+                let _ = run_agent_server(agent_cfg, rx_agent).await;
+            });
+
+            // Wait for startup and initial agent->hub push
+            tokio::time::sleep(Duration::from_millis(1600)).await;
+
+            // Spawn a harmless dummy child process listening on an ephemeral port via powershell/python/node so it appears as a listening service!
+            let mut dummy = Command::new("node.exe")
+                .args([
+                    "-e",
+                    "require('http').createServer(()=>{}).listen(0, '127.0.0.1'); setTimeout(()=>{}, 30000);",
+                ])
+                .spawn()
+                .expect("spawn dummy node listener");
+            let dummy_pid = dummy.id();
+
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+
+            let hub_base = format!("http://127.0.0.1:{hub_port}");
+
+            let blocking_checks = tokio::task::spawn_blocking(move || {
+                let client = ureq::Agent::new();
+
+                // 1. DNS-rebinding Host header must return 403
+                let bad_host = client
+                    .get(&format!("{hub_base}/api/health"))
+                    .set("Host", "evil.example")
+                    .set("X-PortWatch-UI", "1")
+                    .call();
+                assert!(matches!(bad_host, Err(ureq::Error::Status(403, _))));
+
+                // 2. Missing X-PortWatch-UI header must return 403
+                let no_ui_hdr = client.get(&format!("{hub_base}/api/health")).call();
+                assert!(matches!(no_ui_hdr, Err(ureq::Error::Status(403, _))));
+
+                // 3. Valid /api/hosts must include TestAgent online
+                let hosts_val: Value = client
+                    .get(&format!("{hub_base}/api/hosts"))
+                    .set("X-PortWatch-UI", "1")
+                    .call()
+                    .unwrap()
+                    .into_json()
+                    .unwrap();
+                let hosts = hosts_val["hosts"].as_array().unwrap();
+                assert!(hosts.iter().any(|h| h["hostId"] == "TestAgent" && h["online"] == true));
+
+                // 4. Protected self PID challenge via Hub proxy must return 403
+                let self_ch = client
+                    .post(&format!("{hub_base}/api/actions/challenge?host=TestAgent"))
+                    .set("X-PortWatch-UI", "1")
+                    .send_json(json!({ "action": "stop", "pid": std::process::id() }));
+                assert!(matches!(self_ch, Err(ureq::Error::Status(403, _))));
+
+                // 4b. close-conn refusals via Hub -> Agent: unknown tuple 404, IPv6 400.
+                let close = |lip: &str, rip: &str| {
+                    client
+                        .post(&format!("{hub_base}/api/actions/challenge?host=TestAgent"))
+                        .set("X-PortWatch-UI", "1")
+                        .send_json(json!({ "action": "close-conn", "pid": 0, "conn": {
+                            "localIp": lip, "localPort": 1, "remoteIp": rip, "remotePort": 1 } }))
+                };
+                assert!(matches!(close("127.0.0.1", "127.0.0.1"), Err(ureq::Error::Status(404, _))));
+                assert!(matches!(close("::1", "::1"), Err(ureq::Error::Status(400, _))));
+
+                // 5. Challenge dummy child PID via Hub -> Agent signed proxy
+                let ch: ChallengeResponse = client
+                    .post(&format!("{hub_base}/api/actions/challenge?host=TestAgent"))
+                    .set("X-PortWatch-UI", "1")
+                    .send_json(json!({
+                        "action": "kill-tree",
+                        "pid": dummy_pid,
+                        "processName": "node.exe"
+                    }))
+                    .unwrap()
+                    .into_json()
+                    .unwrap();
+                assert_eq!(ch.confirm_code.len(), 4);
+                assert_eq!(ch.target.pid, dummy_pid);
+
+                // 6. Wrong code rejected with 400
+                let bad_exec = client
+                    .post(&format!("{hub_base}/api/actions/execute?host=TestAgent"))
+                    .set("X-PortWatch-UI", "1")
+                    .send_json(json!({
+                        "challengeId": ch.challenge_id,
+                        "checkboxConfirmed": true,
+                        "typedConfirmation": "ZZZZ"
+                    }));
+                assert!(matches!(bad_exec, Err(ureq::Error::Status(400, _))));
+
+                // 7. Valid code + checkbox executes termination cleanly!
+                let good_exec: ExecuteResponse = client
+                    .post(&format!("{hub_base}/api/actions/execute?host=TestAgent"))
+                    .set("X-PortWatch-UI", "1")
+                    .send_json(json!({
+                        "challengeId": ch.challenge_id,
+                        "checkboxConfirmed": true,
+                        "typedConfirmation": ch.confirm_code
+                    }))
+                    .unwrap()
+                    .into_json()
+                    .unwrap();
+                assert!(good_exec.ok);
+
+                // 8. Replay of consumed challengeId returns 404
+                let replay_exec = client
+                    .post(&format!("{hub_base}/api/actions/execute?host=TestAgent"))
+                    .set("X-PortWatch-UI", "1")
+                    .send_json(json!({
+                        "challengeId": ch.challenge_id,
+                        "checkboxConfirmed": true,
+                        "typedConfirmation": ch.confirm_code
+                    }));
+                assert!(matches!(replay_exec, Err(ureq::Error::Status(404, _))));
+            })
+            .await;
+
+            let _ = dummy.kill();
+            let _ = dummy.wait();
+            let _ = shutdown_tx.send(true);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = std::fs::remove_file(&temp_db);
+            blocking_checks.unwrap();
+        });
+    }
+}

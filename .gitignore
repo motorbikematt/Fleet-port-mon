@@ -1,0 +1,19 @@
+# Build output
+/target/
+
+# Local-only: context, archives, working files
+/local/
+
+# Private fleet settings and generated bundles (contain IPs, machine names, shared secret)
+/deploy/fleet.local.psd1
+/deploy/hub-stage/
+*.toml.local
+agent.toml
+hub.toml
+
+# Binaries and databases
+*.exe
+*.pdb
+*.db
+*.db-wal
+*.db-shm

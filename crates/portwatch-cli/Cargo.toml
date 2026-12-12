@@ -1,0 +1,22 @@
+[package]
+name = "portwatch-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "portwatch"
+path = "src/main.rs"
+
+[dependencies]
+portwatch-core = { path = "../portwatch-core" }
+portwatch-win = { path = "../portwatch-win" }
+portwatch-hub = { path = "../portwatch-hub" }
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+windows-service.workspace = true
+
+[build-dependencies]
+winres.workspace = true

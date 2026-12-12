@@ -1,0 +1,9 @@
+[package]
+name = "portwatch-win"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+portwatch-core = { path = "../portwatch-core" }
+serde.workspace = true
+serde_json.workspace = true

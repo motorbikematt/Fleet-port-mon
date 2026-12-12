@@ -1,0 +1,12 @@
+[package]
+name = "portwatch-hub"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+portwatch-core = { path = "../portwatch-core" }
+portwatch-win = { path = "../portwatch-win" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true

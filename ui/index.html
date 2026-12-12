@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PortWatch v2 — Native Server Ports, Clients, History &amp; SSH Agents</title>
+  <meta name="theme-color" id="themeColorMeta" content="#0b0f17" />
+  <link rel="icon" id="hostFavicon" href="data:," />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="host-frame" aria-hidden="true"></div>
+  <div id="identityBar" class="identity-bar" role="status" aria-live="polite">
+    <div class="identity-hops" id="identityHops"></div>
+    <div class="identity-right">
+      <span id="identitySentence" class="identity-sentence"></span>
+      <span id="identityMode" class="identity-mode">…</span>
+    </div>
+  </div>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+            <circle cx="5" cy="12" r="2.6" fill="#38bdf8"/>
+            <circle cx="12" cy="5.5" r="2.6" fill="#a855f7"/>
+            <circle cx="12" cy="18.5" r="2.6" fill="#22c55e"/>
+            <circle cx="19" cy="12" r="2.6" fill="#f59e0b"/>
+            <path d="M7.3 10.6L9.8 7.3M7.3 13.4L9.8 16.7M14.2 7.3L16.7 10.6M14.2 16.7L16.7 13.4" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title-row">
+            <h1>PortWatch <span class="v2-tag">v2 Rust</span></h1>
+            <span id="modeBadge" class="pill pill-neutral">Loading…</span>
+            <span id="hostBadge" class="pill pill-neutral">—</span>
+            <span id="tailscaleBadge" class="pill pill-tailscale">Tailscale</span>
+            <span id="collectorBadge" class="pill pill-gpu" title="Native Win32 + Kernel-Process ETW · 0 MB RTX VRAM">Win32 · 0 VRAM</span>
+          </div>
+          <div id="metaSubtitle" class="brand-subtitle">Initializing native telemetry…</div>
+        </div>
+      </div>
+
+      <div class="controls-group">
+        <div class="live-status" id="liveIndicator">
+          <span class="dot"></span>
+          <span id="liveText">Live</span>
+        </div>
+        <select id="pollSelect" class="control-select" title="Auto-refresh interval">
+          <option value="2000">2s</option>
+          <option value="3000" selected>3s</option>
+          <option value="5000">5s</option>
+          <option value="10000">10s</option>
+          <option value="0">Paused</option>
+        </select>
+        <button id="refreshBtn" class="btn btn-secondary" type="button">Refresh</button>
+      </div>
+    </header>
+
+    <!-- Multi-Host Switcher (Visible in Hub Mode) -->
+    <section id="hostSwitcherBar" class="host-switcher hidden" aria-label="Monitored hosts"></section>
+
+    <!-- Active Unacknowledged Alert Banner -->
+    <section id="alertBanner" class="alert-banner hidden"></section>
+
+    <!-- KPI Strip with Live Sparklines -->
+    <section class="kpi-grid" aria-label="Key metrics">
+      <div class="kpi-card" data-jump="ports">
+        <div class="kpi-head">
+          <span class="kpi-label">Listening Services</span>
+          <span id="kpiSystemNote" class="kpi-sub-pill">0 system</span>
+        </div>
+        <div class="kpi-body">
+          <div class="kpi-value" id="kpiListening">—</div>
+          <div class="kpi-spark" id="sparkListening"></div>
+        </div>
+        <div class="kpi-foot" id="kpiListeningFoot">App &amp; dev ports open</div>
+      </div>
+
+      <div class="kpi-card" data-jump="ports">
+        <div class="kpi-head">
+          <span class="kpi-label">Active Connections</span>
+          <span class="kpi-sub-pill pill-ok">ESTABLISHED</span>
+        </div>
+        <div class="kpi-body">
+          <div class="kpi-value" id="kpiActiveConns">—</div>
+          <div class="kpi-spark" id="sparkConns"></div>
+        </div>
+        <div class="kpi-foot" id="kpiConnsFoot">Inbound live sockets</div>
+      </div>
+
+      <div class="kpi-card" data-jump="clients">
+        <div class="kpi-head">
+          <span class="kpi-label">Who's Connected</span>
+          <span id="kpiRemoteNote" class="kpi-sub-pill pill-tailscale">0 remote</span>
+        </div>
+        <div class="kpi-body">
+          <div class="kpi-value" id="kpiClients">—</div>
+          <div class="kpi-spark" id="sparkClients"></div>
+        </div>
+        <div class="kpi-foot" id="kpiClientsFoot">Unique active peers</div>
+      </div>
+
+      <div class="kpi-card" data-jump="ssh">
+        <div class="kpi-head">
+          <span class="kpi-label">SSH &amp; AI Agents</span>
+          <span id="kpiSshNote" class="kpi-sub-pill pill-amber">0 SSH</span>
+        </div>
+        <div class="kpi-body">
+          <div class="kpi-value" id="kpiAgents">—</div>
+          <div class="kpi-spark" id="sparkAgents"></div>
+        </div>
+        <div class="kpi-foot" id="kpiAgentsFoot">agy · claude · llama.cpp</div>
+      </div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabbar" role="tablist">
+      <button class="tab-btn active" data-tab="overview" role="tab">Visual Map</button>
+      <button class="tab-btn" data-tab="ports" role="tab">Ports &amp; Services <span class="tab-count" id="tabCountPorts">0</span></button>
+      <button class="tab-btn" data-tab="clients" role="tab">Who's Connected <span class="tab-count" id="tabCountClients">0</span></button>
+      <button class="tab-btn" data-tab="ssh" role="tab">SSH &amp; Agents <span class="tab-count" id="tabCountSsh">0</span></button>
+      <button class="tab-btn" data-tab="history" role="tab">History &amp; Alerts <span class="tab-count" id="tabCountAlerts">0</span></button>
+      <button class="tab-btn" data-tab="audit" role="tab">Audit Log <span class="tab-count" id="tabCountAudit">0</span></button>
+    </nav>
+
+    <main class="main-content">
+      <!-- TAB 1: Overview & Interactive SVG Visual Map -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Live Connection Topology</h2>
+              <p class="panel-desc">Click any client, open port, or AI agent node to inspect details or manage its process.</p>
+            </div>
+            <div class="legend">
+              <span class="legend-item"><i class="swatch sw-ai"></i>AI / LLM</span>
+              <span class="legend-item"><i class="swatch sw-web"></i>Web / Preview</span>
+              <span class="legend-item"><i class="swatch sw-ssh"></i>SSH / Remote</span>
+              <span class="legend-item"><i class="swatch sw-db"></i>DB / Infra</span>
+              <span class="legend-item"><i class="swatch sw-agent"></i>CLI Agent</span>
+            </div>
+          </div>
+          <div class="topology-wrap">
+            <div class="topo-columns-header">
+              <span>WHO (Clients &amp; Tailscale Peers)</span>
+              <span>OPEN PORTS &amp; SERVICES</span>
+              <span>AI AGENTS &amp; LLM WORKLOADS</span>
+            </div>
+            <div id="topologyCanvas" class="topology-canvas"></div>
+          </div>
+        </div>
+
+        <div class="overview-split">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Active App Ports</h2>
+              <button class="link-btn" data-jump="ports" type="button">View all →</button>
+            </div>
+            <div id="overviewPortsList" class="compact-list"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Active SSH &amp; CLI Agents</h2>
+              <button class="link-btn" data-jump="ssh" type="button">Inspect trees →</button>
+            </div>
+            <div id="overviewAgentsList" class="compact-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Ports & Services -->
+      <section id="tab-ports" class="tab-panel">
+        <div class="panel">
+          <div class="toolbar">
+            <input id="portSearch" class="search-input" type="search" placeholder="Search port, program, model, command line, or client IP…" />
+            <div class="filter-chips" id="categoryChips">
+              <button class="chip active" data-cat="all" type="button">All</button>
+              <button class="chip" data-cat="ai" type="button">AI / LLM</button>
+              <button class="chip" data-cat="web" type="button">Web / Dev</button>
+              <button class="chip" data-cat="ssh" type="button">SSH / Remote</button>
+              <button class="chip" data-cat="db" type="button">DB / Infra</button>
+              <button class="chip" data-cat="app" type="button">Other Apps</button>
+            </div>
+            <label class="toggle-check">
+              <input id="hideSystemToggle" type="checkbox" checked />
+              <span>Hide Windows System</span>
+            </label>
+            <label class="toggle-check">
+              <input id="activeOnlyToggle" type="checkbox" />
+              <span>Active connections only</span>
+            </label>
+          </div>
+          <div id="portsContainer" class="cards-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Who's Connected -->
+      <section id="tab-clients" class="tab-panel">
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Connected Clients &amp; Tailscale Peers</h2>
+              <p class="panel-desc">Every remote IP / Tailscale device connected to open ports on the selected host.</p>
+            </div>
+            <label class="toggle-check">
+              <input id="hideLocalClientsToggle" type="checkbox" />
+              <span>Hide localhost</span>
+            </label>
+          </div>
+          <div id="clientsContainer" class="cards-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SSH Sessions & AI Agents -->
+      <section id="tab-ssh" class="tab-panel">
+        <div class="ssh-layout">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>AI CLI Agents &amp; LLM Servers</h2>
+                <p class="panel-desc">Running instances of <code>agy.exe</code>, <code>claude.exe</code>, <code>llama.exe</code>, and related workloads.</p>
+              </div>
+            </div>
+            <div id="agentsContainer" class="cards-grid single-col"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Remote SSH Sessions &amp; Process Trees</h2>
+                <p class="panel-desc">Live <code>sshd.exe</code> sessions correlated with remote client IP, authenticated user, and spawned processes.</p>
+              </div>
+            </div>
+            <div id="sshSessionsContainer" class="stack-list"></div>
+
+            <div class="sub-section" id="recentSshLoginsSection">
+              <h3>Recent OpenSSH Accepted Logins</h3>
+              <div id="recentSshLoginsList" class="mini-table-wrap"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: History & Alerts (SQLite Flight Recorder on Hub / Ring Buffer on Drop-In Agent) -->
+      <section id="tab-history" class="tab-panel">
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Alerts &amp; Baseline Security Rules</h2>
+              <p class="panel-desc">Alerts emit native Windows Event Log entries (Event ID <code>4001</code>) and appear here. Trust expected wildcard ports to add them to your host baseline.</p>
+            </div>
+            <div class="action-btn-group">
+              <button id="ackAllAlertsBtn" class="btn btn-secondary btn-sm" type="button">Acknowledge All</button>
+              <button id="refreshHistoryBtn" class="btn btn-secondary btn-sm" type="button">Reload</button>
+            </div>
+          </div>
+          <div id="alertsContainer" class="stack-list"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Delta Event Timeline (Flight Recorder)</h2>
+              <p class="panel-desc">Coalesced state transitions: ports opened/closed, peers connected/disconnected, SSH logins, and agent runs (CLI secrets auto-redacted).</p>
+            </div>
+          </div>
+          <div class="toolbar">
+            <input id="historySearch" class="search-input" type="search" placeholder="Filter timeline by port, process, peer, or summary…" />
+            <select id="historyTypeSelect" class="control-select">
+              <option value="">All Event Types</option>
+              <option value="PortOpened">PortOpened</option>
+              <option value="PortClosed">PortClosed</option>
+              <option value="ClientConnected">ClientConnected</option>
+              <option value="ClientDisconnected">ClientDisconnected</option>
+              <option value="AgentStarted">AgentStarted</option>
+              <option value="AgentExited">AgentExited</option>
+              <option value="SshLoginAccepted">SshLoginAccepted</option>
+            </select>
+          </div>
+          <div id="historyContainer" class="mini-table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB 6: Audit Log -->
+      <section id="tab-audit" class="tab-panel">
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Management Action Audit Log</h2>
+              <p class="panel-desc">Every verification challenge, confirmed termination, and blocked request is logged to Windows Event Log (<code>3001</code>–<code>3003</code>) and Hub SQLite.</p>
+            </div>
+            <button id="refreshAuditBtn" class="btn btn-secondary" type="button">Reload Log</button>
+          </div>
+          <div id="auditContainer" class="mini-table-wrap"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-over Detail Drawer -->
+  <aside id="detailDrawer" class="drawer hidden" aria-label="Details inspector">
+    <div class="drawer-header">
+      <div>
+        <div id="drawerEyebrow" class="drawer-eyebrow">SERVICE DETAILS</div>
+        <h3 id="drawerTitle">—</h3>
+      </div>
+      <button id="drawerCloseBtn" class="icon-btn" type="button" aria-label="Close">✕</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
+
+  <!-- Double-Verification Management Modal -->
+  <div id="verifyModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="verifyModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <div class="modal-badge">DOUBLE VERIFICATION REQUIRED</div>
+          <h3 id="verifyModalTitle">Confirm Process Action</h3>
+        </div>
+        <button id="modalCloseBtn" class="icon-btn" type="button" aria-label="Cancel">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="modalCautionBanner" class="caution-banner hidden"></div>
+
+        <div class="verify-step">
+          <div class="step-label"><span class="step-num">1</span> Review Exact Target &amp; Impact</div>
+          <div id="modalTargetSummary" class="impact-box"></div>
+          <label class="verify-checkbox">
+            <input id="modalCheckbox" type="checkbox" />
+            <span id="modalCheckboxText">I confirm I want to terminate this exact process and close its listed ports.</span>
+          </label>
+        </div>
+
+        <div class="verify-step">
+          <div class="step-label">
+            <span class="step-num">2</span> Type Single-Use Confirmation Code
+            <span id="modalCountdown" class="countdown-pill">60s</span>
+          </div>
+          <div class="code-challenge-row">
+            <div class="code-box" id="modalCodeDisplay">----</div>
+            <input
+              id="modalCodeInput"
+              class="code-input"
+              type="text"
+              maxlength="4"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Enter 4-char code"
+            />
+          </div>
+        </div>
+
+        <div id="modalError" class="modal-error hidden"></div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="modalCancelBtn" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="modalConfirmBtn" class="btn btn-danger" type="button" disabled>Confirm &amp; Execute</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
