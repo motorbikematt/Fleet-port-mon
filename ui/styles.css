@@ -623,6 +623,16 @@ table.data-table th { color: var(--text-dim); font-weight: 600; text-transform: 
   flex-direction: column;
 }
 .drawer.hidden { display: none; }
+.tab-btn.hidden { display: none; }
+.meter-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.meter-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 16px; }
+.meter-card { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+.meter-card .meter-label { color: var(--text-dim); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+.meter-card .meter-value { font-size: 18px; font-weight: 700; margin-top: 4px; }
+.meter-card .meter-sub { color: var(--text-dim); font-size: 12px; margin-top: 2px; }
+.meter-section { margin-top: 14px; }
+.meter-section h3 { font-size: 13px; margin: 0 0 6px; }
+table.data-table td.num, table.data-table th.num { text-align: right; }
 .drawer-header { display: flex; align-items: flex-start; justify-content: space-between; padding: 16px 18px; border-bottom: 1px solid var(--border); }
 .drawer-eyebrow { font-size: 11px; font-weight: 700; color: var(--accent-web); letter-spacing: 0.06em; }
 .drawer-header h3 { margin: 3px 0 0; font-size: 17px; }

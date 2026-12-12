@@ -1259,12 +1259,101 @@
     }
   }
 
+  // ---- Token meter tab (hub only: /api/token-meter/* exists on the hub) ----
+  const meter = { hosts: [], host: null, mode: 'current', timer: null };
+  const fmtInt = (n) => Number(n || 0).toLocaleString('en-US');
+  const fmtUsd = (n) => '$' + Number(n || 0).toFixed(Number(n || 0) >= 10 ? 2 : 3);
+
+  async function loadMeterHosts() {
+    try {
+      const resp = await apiFetch('/api/token-meter/hosts');
+      meter.hosts = resp.ok ? ((await resp.json()).meters || []) : [];
+    } catch {
+      meter.hosts = [];
+    }
+    const has = meter.hosts.length > 0;
+    $('#tabBtnMeter').classList.toggle('hidden', !has);
+    if (!has) {
+      if (state.activeTab === 'meter') switchTab('overview');
+      return;
+    }
+    if (!meter.hosts.some((m) => m.hostId === meter.host)) meter.host = meter.hosts[0].hostId;
+    const sel = $('#meterHostSelect');
+    sel.innerHTML = meter.hosts.map((m) => `<option value="${esc(m.hostId)}">${esc(m.hostId)}</option>`).join('');
+    sel.value = meter.host;
+    sel.classList.toggle('hidden', meter.hosts.length < 2);
+    const cur = meter.hosts.find((m) => m.hostId === meter.host);
+    $('#tabCountMeter').textContent = cur ? fmtInt(cur.status.requests24h) : '0';
+  }
+
+  function meterRollupTable(title, list, tiers) {
+    const keys = Object.keys(tiers);
+    if (!list || !list.length) return '';
+    const head = ['<th>' + esc(title) + '</th>', '<th class="num">Requests</th>', '<th class="num">Tokens</th>', '<th class="num">GPU time</th>']
+      .concat(keys.map((k) => `<th class="num">${esc(tiers[k])}</th>`), ['<th class="num">Electricity</th>']).join('');
+    const rows = list.map((g) => '<tr>' + [
+      `<td>${esc(g.key || '(none)')}</td>`,
+      `<td class="num">${fmtInt(g.requests)}</td>`,
+      `<td class="num">${fmtInt(g.totalTokens)}</td>`,
+      `<td class="num">${(g.elapsedMs / 1000).toFixed(1)} s</td>`,
+    ].concat(keys.map((k) => `<td class="num">${fmtUsd(g.equivalents[k] && g.equivalents[k].standardUsd)}</td>`),
+      [`<td class="num">${fmtUsd(g.electricityUsd)}</td>`]).join('') + '</tr>').join('');
+    return `<div class="meter-section mini-table-wrap"><table class="data-table"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+
+  async function loadMeter() {
+    await loadMeterHosts();
+    if (!meter.host) return;
+    const host = encodeURIComponent(meter.host);
+    try {
+      const [sr, rr] = await Promise.all([
+        apiFetch(`/api/token-meter/summary?host=${host}&mode=${meter.mode}`),
+        apiFetch(`/api/token-meter/runs?host=${host}&limit=25`),
+      ]);
+      if (!sr.ok || !rr.ok) throw new Error(`HTTP ${sr.status}/${rr.status}`);
+      const s = await sr.json();
+      const runs = (await rr.json()).runs || [];
+      const L = s.lifetime;
+      const cur = meter.hosts.find((m) => m.hostId === meter.host);
+      const st = cur ? cur.status : {};
+      const cards = [
+        ['Requests', fmtInt(L.requests), `${fmtInt(st.requests24h)} in last 24 h`],
+        ['Tokens', fmtInt(L.totalTokens), `${fmtInt(L.promptTokens)} in / ${fmtInt(L.completionTokens)} out`],
+        ['GPU time', (L.elapsedMs / 3600000).toFixed(2) + ' h', `electricity ${fmtUsd(L.electricityUsd)}`],
+      ];
+      Object.keys(s.tiers).forEach((k) => {
+        const e = L.equivalents[k] || {};
+        cards.push([s.tiers[k], fmtUsd(e.standardUsd), `batch ${fmtUsd(e.batchUsd)}`]);
+      });
+      $('#meterCards').innerHTML = cards.map(([l, v, sub]) =>
+        `<div class="meter-card"><div class="meter-label">${esc(l)}</div><div class="meter-value">${esc(v)}</div><div class="meter-sub">${esc(sub)}</div></div>`).join('');
+      const runRows = runs.map((r) => `<tr><td>${esc(new Date(r.ts * 1000).toLocaleString())}</td><td>${esc(r.device)}</td><td>${esc(r.job || '')}</td><td>${esc(r.model)}</td>` +
+        `<td class="num">${fmtInt(r.promptTokens)} / ${fmtInt(r.completionTokens)}</td><td class="num">${r.predictedTps ? r.predictedTps.toFixed(1) : ''}</td><td>${esc(r.finishReason || '')}</td></tr>`).join('');
+      $('#meterTables').innerHTML =
+        meterRollupTable('Job', s.byJob, s.tiers) +
+        meterRollupTable('Device', s.byDevice, s.tiers) +
+        meterRollupTable('Model', s.byModel, s.tiers) +
+        meterRollupTable('llama.cpp build', s.byBuild, s.tiers) +
+        `<div class="meter-section"><h3>Recent requests</h3><div class="mini-table-wrap"><table class="data-table"><thead><tr><th>Time</th><th>Device</th><th>Job</th><th>Model</th><th class="num">Tokens in / out</th><th class="num">tok/s</th><th>Finish</th></tr></thead><tbody>${runRows}</tbody></table></div></div>`;
+      $('#meterDesc').textContent = `${meter.host}: meter ${st.mode || '?'} on port ${st.port || '?'}${st.upstreamOk ? '' : ' (llama.cpp not answering)'} · ` +
+        `${s.mode} rates · GPU ${s.electricity.gpuWatts} W at $${s.electricity.usdPerKwh}/kWh. No prompts or completions are stored.`;
+    } catch (e) {
+      $('#meterTables').innerHTML = `<div class="empty-state">Token meter unavailable: ${esc(e.message)}</div>`;
+    }
+  }
+
   function switchTab(tabName) {
     state.activeTab = tabName;
     $$('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
     $$('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tabName}`));
     if (tabName === 'audit') loadAudit();
     if (tabName === 'history') loadHistoryAndAlerts();
+    clearInterval(meter.timer);
+    meter.timer = null;
+    if (tabName === 'meter') {
+      loadMeter();
+      meter.timer = setInterval(loadMeter, 30000);
+    }
   }
 
   function bindEvents() {
@@ -1352,6 +1441,9 @@
     });
 
     $('#refreshAuditBtn').addEventListener('click', loadAudit);
+    $('#refreshMeterBtn').addEventListener('click', loadMeter);
+    $('#meterHostSelect').addEventListener('change', (e) => { meter.host = e.target.value; loadMeter(); });
+    $('#meterModeSelect').addEventListener('change', (e) => { meter.mode = e.target.value; loadMeter(); });
     $('#refreshHistoryBtn').addEventListener('click', loadHistoryAndAlerts);
     $('#ackAllAlertsBtn').addEventListener('click', async () => {
       await apiFetch('/api/alerts/ack', {
@@ -1428,6 +1520,11 @@
     loadHistoryAndAlerts();
     loadAudit();
     resetPollTimer();
+    // The tab appears only on a hub that sees a metered host; re-checked every minute.
+    if (state.serverMode === 'hub') {
+      loadMeterHosts();
+      setInterval(loadMeterHosts, 60000);
+    }
   }
 
   boot();

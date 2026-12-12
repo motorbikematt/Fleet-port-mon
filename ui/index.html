@@ -123,6 +123,7 @@
       <button class="tab-btn" data-tab="ssh" role="tab">SSH &amp; Agents <span class="tab-count" id="tabCountSsh">0</span></button>
       <button class="tab-btn" data-tab="history" role="tab">History &amp; Alerts <span class="tab-count" id="tabCountAlerts">0</span></button>
       <button class="tab-btn" data-tab="audit" role="tab">Audit Log <span class="tab-count" id="tabCountAudit">0</span></button>
+      <button class="tab-btn hidden" id="tabBtnMeter" data-tab="meter" role="tab">Token Savings <span class="tab-count" id="tabCountMeter">0</span></button>
     </nav>
 
     <main class="main-content">
@@ -295,6 +296,28 @@
             <button id="refreshAuditBtn" class="btn btn-secondary" type="button">Reload Log</button>
           </div>
           <div id="auditContainer" class="mini-table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB 7: Token meter (shown only when an agent runs [token_meter]) -->
+      <section id="tab-meter" class="tab-panel">
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>llama.cpp Token Savings</h2>
+              <p class="panel-desc" id="meterDesc">Every metered llama.cpp request, priced at paid-API rates, next to the GPU's electricity cost. Numbers only: no prompts or completions are stored.</p>
+            </div>
+            <div class="meter-controls">
+              <select id="meterHostSelect" class="control-select" title="Metered host"></select>
+              <select id="meterModeSelect" class="control-select" title="Which rates to price at">
+                <option value="current">Current rates</option>
+                <option value="historical">Historical rates</option>
+              </select>
+              <button id="refreshMeterBtn" class="btn btn-secondary" type="button">Reload</button>
+            </div>
+          </div>
+          <div id="meterCards" class="meter-cards"></div>
+          <div id="meterTables"></div>
         </div>
       </section>
     </main>

@@ -94,6 +94,8 @@ clients need no change and cannot bypass it. It binds only while llama.cpp answe
 If llama.cpp is still on the Tailscale address, the meter serves on `fallback_port` and raises
 a `token_meter_bypass` alert. Allow the listen port in the agent's Tailscale firewall rule.
 
+- The hub dashboard gains a **Token Savings** tab when any agent reports a meter; the hub
+  fetches the meter's JSON itself, so browsers only talk to the hub.
 - `http://<host>:9931/meter/ui` scoreboard; `/meter/summary`, `/meter/runs`, `/meter/status`
   JSON (Tailscale/localhost clients and allowlisted Host headers only).
 - `portwatch meter report --config agent.toml`, `portwatch meter rates [add ...]`,

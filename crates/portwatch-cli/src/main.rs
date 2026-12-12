@@ -1234,6 +1234,9 @@ async fn run_hub_server(
         .route("/api/actions/challenge", post(hub_challenge))
         .route("/api/actions/execute", post(hub_execute))
         .route("/api/internal/ingest", post(hub_internal_ingest))
+        .route("/api/token-meter/hosts", get(hub_meter_hosts))
+        .route("/api/token-meter/summary", get(hub_meter_summary))
+        .route("/api/token-meter/runs", get(hub_meter_runs))
         .with_state(Arc::clone(&state));
 
     println!(
@@ -1253,6 +1256,114 @@ async fn run_hub_server(
         shutdown_rx,
     )
     .await
+}
+
+// ----------------------------------------------------------------------------
+// Token meter panel: the hub finds meters from agent snapshots (`meta.tokenMeter` plus the
+// agent's Tailscale IP) and fetches their `/meter/*` JSON server-side, so the browser only
+// ever talks to the hub. Only Tailscale IPs and fixed paths are fetched.
+// ----------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MeterQuery {
+    host: Option<String>,
+    mode: Option<String>,
+    limit: Option<u32>,
+}
+
+/// (host_id, "ip:port", status) for every host whose snapshot reports a listening meter.
+fn meter_targets(st: &HubAppState) -> Vec<(String, String, TokenMeterStatus)> {
+    let mut out = Vec::new();
+    for h in st.hub.list_hosts() {
+        if !h.online {
+            continue;
+        }
+        let Some(snap) = st.hub.get_host_snapshot(Some(&h.host_id)) else { continue };
+        let (Some(tm), Some(ip)) = (snap.meta.token_meter, snap.meta.tailscale_ip) else { continue };
+        if let (true, Some(port)) = (tm.listening, tm.port) {
+            if is_tailscale_ip(&ip) {
+                out.push((h.host_id.clone(), format!("{ip}:{port}"), tm));
+            }
+        }
+    }
+    out
+}
+
+fn hub_meter_guard(st: &HubAppState, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Response> {
+    check_client_ip_allowed(peer, st.cfg.allow_lan)?;
+    let allowed = st.allowed_hosts.read().unwrap().clone();
+    check_browser_api_guard(headers, &allowed)
+}
+
+async fn hub_meter_hosts(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = hub_meter_guard(&st, peer, &headers) {
+        return r;
+    }
+    let meters: Vec<Value> = meter_targets(&st)
+        .into_iter()
+        .map(|(host_id, _, status)| json!({ "hostId": host_id, "status": status }))
+        .collect();
+    json_resp(200, json!({ "meters": meters }))
+}
+
+/// GETs `http://<meter>/<path_and_query>` for `host` and relays the JSON.
+async fn hub_meter_fetch(st: &HubAppState, host: Option<&str>, path_and_query: String) -> Response {
+    let targets = meter_targets(st);
+    let target = match host {
+        Some(h) => targets.into_iter().find(|(id, _, _)| id.eq_ignore_ascii_case(h)),
+        None => targets.into_iter().next(),
+    };
+    let Some((_, authority, _)) = target else {
+        return json_resp(404, json!({ "error": "No token meter is reported for that host." }));
+    };
+    let url = format!("http://{authority}{path_and_query}");
+    let res = tokio::task::spawn_blocking(move || {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .get(&url)
+            .call()
+            .ok()
+            .and_then(|r| r.into_json::<Value>().ok())
+    })
+    .await
+    .ok()
+    .flatten();
+    match res {
+        Some(v) => json_resp(200, v),
+        None => json_resp(502, json!({ "error": "Token meter did not answer." })),
+    }
+}
+
+async fn hub_meter_summary(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(q): Query<MeterQuery>,
+) -> Response {
+    if let Err(r) = hub_meter_guard(&st, peer, &headers) {
+        return r;
+    }
+    let mode = if q.mode.as_deref() == Some("historical") { "historical" } else { "current" };
+    hub_meter_fetch(&st, q.host.as_deref(), format!("/meter/summary?mode={mode}")).await
+}
+
+async fn hub_meter_runs(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(st): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(q): Query<MeterQuery>,
+) -> Response {
+    if let Err(r) = hub_meter_guard(&st, peer, &headers) {
+        return r;
+    }
+    let limit = q.limit.unwrap_or(25).clamp(1, 200);
+    hub_meter_fetch(&st, q.host.as_deref(), format!("/meter/runs?limit={limit}")).await
 }
 
 async fn hub_index(
