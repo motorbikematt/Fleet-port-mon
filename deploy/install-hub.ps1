@@ -22,6 +22,10 @@ if (-not (Test-Path $stagedExe) -or -not (Test-Path $stagedToml)) {
 
 $installDir = "C:\ProgramData\PortWatch"
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+# The service runs as SYSTEM from this folder: only SYSTEM and Administrators may write here,
+# so a standard user can't plant a DLL beside portwatch.exe or swap the binary. Users keep
+# read access so Event Viewer can load the message table from portwatch.exe.
+& icacls.exe $installDir /inheritance:r /grant:r "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F" "BUILTIN\Users:(OI)(CI)RX" | Out-Null
 
 $svcName = "PortWatchHub"
 $existingSvc = Get-Service -Name $svcName -ErrorAction SilentlyContinue

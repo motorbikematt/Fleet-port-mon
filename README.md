@@ -84,3 +84,6 @@ machines are magenta.
 ## Windows Event Log IDs
 1001 service lifecycle · 2001 port change · 3001 challenge issued · 3002 process terminated ·
 3003 action blocked · 3004 connection closed · 4001 alert triggered
+
+## License
+MIT. See [LICENSE](LICENSE).
