@@ -35,14 +35,28 @@ struct Slot {
     suppressed: u64,
 }
 
+/// What to do with one rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+    /// Log it; `suppressed` repeats of the same (ip, reason) were not logged since the last line.
+    Log { suppressed: u64 },
+    /// The key table is full: log one aggregate line for `dropped` rejections from sources that
+    /// could not be tracked individually (at most once per window).
+    Overflow { dropped: u64 },
+    /// Counted, not logged now.
+    Suppress,
+}
+
 /// One logged line per (ip, reason) per window; repeats are counted and reported on the next
-/// line that is logged for the same key.
+/// line that is logged for the same key. When the table is full, untracked sources are still
+/// counted and reported in one aggregate line per window, so nothing is dropped silently.
 #[derive(Debug)]
 pub struct RejectLimiter {
     window_ms: i64,
     slots: HashMap<(String, String), Slot>,
-    /// Rejections dropped because the key table was full.
-    pub overflow_dropped: u64,
+    /// Rejections not itemized: untracked sources while full, plus repeats of evicted keys.
+    overflow_pending: u64,
+    overflow_window_start_ms: Option<i64>,
 }
 
 impl Default for RejectLimiter {
@@ -53,34 +67,57 @@ impl Default for RejectLimiter {
 
 impl RejectLimiter {
     pub fn new(window_ms: i64) -> Self {
-        Self { window_ms, slots: HashMap::new(), overflow_dropped: 0 }
+        Self { window_ms, slots: HashMap::new(), overflow_pending: 0, overflow_window_start_ms: None }
     }
 
-    /// `Some(n)` when this rejection should be logged, where `n` is how many repeats of it
-    /// were suppressed since the last logged line; `None` when it is suppressed.
-    pub fn admit(&mut self, ip: &str, reason: &str, now_ms: i64) -> Option<u64> {
+    pub fn admit(&mut self, ip: &str, reason: &str, now_ms: i64) -> Admit {
         let key = (ip.to_string(), reason.to_string());
         if let Some(slot) = self.slots.get_mut(&key) {
             if now_ms - slot.window_start_ms < self.window_ms {
                 slot.suppressed += 1;
-                return None;
+                return Admit::Suppress;
             }
             let n = slot.suppressed;
             slot.window_start_ms = now_ms;
             slot.suppressed = 0;
-            return Some(n);
+            return Admit::Log { suppressed: n };
         }
         if self.slots.len() >= MAX_KEYS {
+            // Evict expired keys; their unreported repeats move to the aggregate count.
             let window = self.window_ms;
-            self.slots.retain(|_, s| now_ms - s.window_start_ms < window || s.suppressed > 0);
-            if self.slots.len() >= MAX_KEYS {
-                self.overflow_dropped += 1;
-                return None;
+            let mut carried = 0;
+            self.slots.retain(|_, s| {
+                let keep = now_ms - s.window_start_ms < window;
+                if !keep {
+                    carried += s.suppressed;
+                }
+                keep
+            });
+            self.overflow_pending += carried;
+        }
+        if self.slots.len() >= MAX_KEYS {
+            self.overflow_pending += 1;
+            let due = self
+                .overflow_window_start_ms
+                .is_none_or(|t| now_ms - t >= self.window_ms);
+            if due {
+                self.overflow_window_start_ms = Some(now_ms);
+                let dropped = std::mem::take(&mut self.overflow_pending);
+                return Admit::Overflow { dropped };
             }
+            return Admit::Suppress;
         }
         self.slots.insert(key, Slot { window_start_ms: now_ms, suppressed: 0 });
-        Some(0)
+        Admit::Log { suppressed: 0 }
     }
+}
+
+/// The aggregate line for `Admit::Overflow`.
+pub fn format_overflow(dropped: u64) -> String {
+    format!(
+        "Rejection log is tracking {MAX_KEYS} sources, its limit: {dropped} rejection(s) from further sources (or repeats of expired ones) were not itemized in the last {} min.",
+        REJECT_WINDOW_MS / 60_000
+    )
 }
 
 fn clean(s: &str) -> String {
@@ -122,25 +159,33 @@ mod tests {
     #[test]
     fn limiter_logs_once_per_window_and_reports_suppressed() {
         let mut l = RejectLimiter::new(1000);
-        assert_eq!(l.admit("100.64.0.9", "host", 0), Some(0));
-        assert_eq!(l.admit("100.64.0.9", "host", 10), None);
-        assert_eq!(l.admit("100.64.0.9", "host", 20), None);
-        assert_eq!(l.admit("100.64.0.9", "ip", 30), Some(0), "different reason is its own key");
-        assert_eq!(l.admit("100.64.0.8", "host", 40), Some(0), "different IP is its own key");
-        assert_eq!(l.admit("100.64.0.9", "host", 1000), Some(2), "next window reports the 2 suppressed");
-        assert_eq!(l.admit("100.64.0.9", "host", 1001), None);
+        assert_eq!(l.admit("100.64.0.9", "host", 0), Admit::Log { suppressed: 0 });
+        assert_eq!(l.admit("100.64.0.9", "host", 10), Admit::Suppress);
+        assert_eq!(l.admit("100.64.0.9", "host", 20), Admit::Suppress);
+        assert_eq!(l.admit("100.64.0.9", "ip", 30), Admit::Log { suppressed: 0 }, "different reason is its own key");
+        assert_eq!(l.admit("100.64.0.8", "host", 40), Admit::Log { suppressed: 0 }, "different IP is its own key");
+        assert_eq!(l.admit("100.64.0.9", "host", 1000), Admit::Log { suppressed: 2 }, "next window reports the 2 suppressed");
+        assert_eq!(l.admit("100.64.0.9", "host", 1001), Admit::Suppress);
     }
 
     #[test]
-    fn limiter_caps_keys() {
-        let mut l = RejectLimiter::new(1_000_000);
+    fn full_table_reports_overflow_once_per_window_and_never_silently() {
+        let mut l = RejectLimiter::new(1000);
         for i in 0..MAX_KEYS {
-            assert!(l.admit(&format!("ip{i}"), "r", 0).is_some());
+            assert_eq!(l.admit(&format!("ip{i}"), "r", 0), Admit::Log { suppressed: 0 });
         }
-        assert!(l.admit("one-too-many", "r", 1).is_none());
-        assert_eq!(l.overflow_dropped, 1);
-        // Expired keys are pruned to make room.
-        assert!(l.admit("after-expiry", "r", 2_000_000).is_some());
+        l.admit("ip0", "r", 1); // one suppressed repeat on a tracked key
+        assert_eq!(l.admit("new-1", "r", 2), Admit::Overflow { dropped: 1 }, "first overflow is logged at once");
+        assert_eq!(l.admit("new-2", "r", 3), Admit::Suppress);
+        assert_eq!(l.admit("new-3", "r", 4), Admit::Suppress);
+        // Next window: everything expired is evicted, its repeat (ip0) is carried into the
+        // aggregate, and the new source gets a slot of its own.
+        assert_eq!(l.admit("new-4", "r", 1500), Admit::Log { suppressed: 0 });
+        for i in 0..MAX_KEYS - 1 {
+            l.admit(&format!("fill{i}"), "r", 1500);
+        }
+        assert_eq!(l.admit("new-5", "r", 1501), Admit::Overflow { dropped: 4 }, "new-2, new-3, ip0 repeat, new-5");
+        assert!(format_overflow(4).contains("4 rejection(s)"));
     }
 
     #[test]

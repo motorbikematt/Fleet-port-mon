@@ -85,7 +85,13 @@ pub struct WinCollector {
     /// Host events raised outside the collector (e.g. by the token meter), emitted on the next
     /// collect as (event_type, severity, message, also_write_event_log).
     pending_host_events: Vec<(String, String, String, bool)>,
+    /// Rejection history events, kept apart so a burst cannot crowd out real host events.
+    pending_rejections: Vec<String>,
+    rejections_not_shown: u64,
 }
+
+/// Rejection history events kept per collect cycle (more are summarized in one line).
+const MAX_PENDING_REJECTIONS: usize = 16;
 
 /// How often this machine's own Tailscale IPv4 is re-read. Tailnet IPs are fixed, so the
 /// re-read exists only to raise a warning if one ever changes or disappears.
@@ -202,6 +208,8 @@ impl WinCollector {
             phase_stats: PhaseAccumulator::default(),
             ts_ip: TailscaleIpWatch::default(),
             pending_host_events: Vec::new(),
+            pending_rejections: Vec::new(),
+            rejections_not_shown: 0,
         }
     }
 
@@ -246,12 +254,14 @@ impl WinCollector {
         }
     }
 
-    /// Like `queue_host_event`, for events the caller has already written to the Event Log:
-    /// only the history/hub delta is emitted.
-    pub fn queue_history_event(&mut self, event_type: &str, severity: &str, message: String) {
-        if self.pending_host_events.len() < 64 {
-            self.pending_host_events
-                .push((event_type.to_string(), severity.to_string(), message, false));
+    /// A request rejection the caller has already written to the Event Log: emitted on the next
+    /// collect as a `RequestRejected` history delta only. It has its own small queue; beyond it,
+    /// rejections are counted and summarized in one line instead of displacing host events.
+    pub fn queue_rejection_event(&mut self, message: String) {
+        if self.pending_rejections.len() < MAX_PENDING_REJECTIONS {
+            self.pending_rejections.push(message);
+        } else {
+            self.rejections_not_shown += 1;
         }
     }
 
@@ -877,6 +887,14 @@ impl WinCollector {
             // delta push) a hub alert. Never only a log line nobody reads.
             let _ = eventlog::write_windows_event(severity, eventlog::EVENT_ID_ALERT_TRIGGERED, &msg);
             deltas.push(self.delta_engine.host_event(now_ms, "TailscaleIpChanged", severity, msg));
+        }
+        for msg in std::mem::take(&mut self.pending_rejections) {
+            deltas.push(self.delta_engine.host_event(now_ms, "RequestRejected", "warn", msg));
+        }
+        if self.rejections_not_shown > 0 {
+            let n = std::mem::take(&mut self.rejections_not_shown);
+            let msg = format!("{n} more request rejection(s) since the last scan are in the Windows Event Log (ID 3005) but not in this history.");
+            deltas.push(self.delta_engine.host_event(now_ms, "RequestRejected", "warn", msg));
         }
         for (event_type, severity, msg, write_log) in std::mem::take(&mut self.pending_host_events) {
             if write_log {

@@ -12,7 +12,7 @@ use portwatch_core::auth::*;
 use portwatch_core::classify::{is_loopback_ip, is_tailscale_ip, strip_v6_mapped};
 use portwatch_core::config::{AgentConfig, HubConfig};
 use portwatch_core::delta::DeltaRingBuffer;
-use portwatch_core::reject::{format_rejection, RejectLimiter, Rejection, RejectionRecord};
+use portwatch_core::reject::{format_overflow, format_rejection, Admit, RejectLimiter, Rejection, RejectionRecord};
 use portwatch_core::*;
 use portwatch_hub::HubService;
 use portwatch_meter::{Meter, MeterHost};
@@ -274,19 +274,26 @@ impl RejectLog {
                 if write_event_log {
                     let _ = write_windows_event("warn", EVENT_ID_REQUEST_REJECTED, &msg);
                 }
-                collector.lock().unwrap().queue_history_event("RequestRejected", "warn", msg);
+                collector.lock().unwrap().queue_rejection_event(msg);
             }),
         })
     }
 
     fn record(self: &Arc<Self>, rec: RejectionRecord) {
         let admitted = self.limiter.lock().unwrap().admit(&rec.ip, &rec.reason, now_unix_ms());
-        let Some(suppressed) = admitted else { return };
         let me = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            let name = (me.peer_name)(&rec.ip);
-            (me.sink)(format_rejection(&rec, name.as_deref(), suppressed));
-        });
+        match admitted {
+            Admit::Suppress => {}
+            Admit::Overflow { dropped } => {
+                tokio::task::spawn_blocking(move || (me.sink)(format_overflow(dropped)));
+            }
+            Admit::Log { suppressed } => {
+                tokio::task::spawn_blocking(move || {
+                    let name = (me.peer_name)(&rec.ip);
+                    (me.sink)(format_rejection(&rec, name.as_deref(), suppressed));
+                });
+            }
+        }
     }
 }
 
