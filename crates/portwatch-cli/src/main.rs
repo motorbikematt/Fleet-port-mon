@@ -1259,9 +1259,11 @@ async fn run_hub_server(
 }
 
 // ----------------------------------------------------------------------------
-// Token meter panel: the hub finds meters from agent snapshots (`meta.tokenMeter` plus the
-// agent's Tailscale IP) and fetches their `/meter/*` JSON server-side, so the browser only
-// ever talks to the hub. Only Tailscale IPs and fixed paths are fetched.
+// Token meter panel: the hub finds meters from agent snapshots (`meta.tokenMeter`) and fetches
+// their `/meter/*` JSON server-side, so the browser only ever talks to the hub. The address is
+// the one the hub itself observed for the agent's HMAC-verified pushes (never a self-reported
+// one), parsed as IPv4 in 100.64.0.0/10; paths are fixed, redirects are not followed and the
+// response body is capped.
 // ----------------------------------------------------------------------------
 
 #[derive(Debug, Default, Deserialize)]
@@ -1272,19 +1274,29 @@ struct MeterQuery {
     limit: Option<u32>,
 }
 
-/// (host_id, "ip:port", status) for every host whose snapshot reports a listening meter.
-fn meter_targets(st: &HubAppState) -> Vec<(String, String, TokenMeterStatus)> {
+const METER_MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The Tailscale IPv4 in a hub-recorded `http://<ip>:<port>` agent URL.
+fn observed_tailnet_ipv4(agent_url: &str) -> Option<std::net::Ipv4Addr> {
+    let hostport = agent_url.strip_prefix("http://")?;
+    let (host, _) = hostport.rsplit_once(':')?;
+    let ip: std::net::Ipv4Addr = strip_v6_mapped(host).parse().ok()?;
+    let o = ip.octets();
+    (o[0] == 100 && (o[1] & 0xC0) == 64).then_some(ip)
+}
+
+/// (host_id, meter address, status) for every online remote host reporting a listening meter.
+fn meter_targets(st: &HubAppState) -> Vec<(String, std::net::SocketAddrV4, TokenMeterStatus)> {
     let mut out = Vec::new();
     for h in st.hub.list_hosts() {
-        if !h.online {
+        if !h.online || h.is_local {
             continue;
         }
+        let Some(ip) = h.agent_url.as_deref().and_then(observed_tailnet_ipv4) else { continue };
         let Some(snap) = st.hub.get_host_snapshot(Some(&h.host_id)) else { continue };
-        let (Some(tm), Some(ip)) = (snap.meta.token_meter, snap.meta.tailscale_ip) else { continue };
+        let Some(tm) = snap.meta.token_meter else { continue };
         if let (true, Some(port)) = (tm.listening, tm.port) {
-            if is_tailscale_ip(&ip) {
-                out.push((h.host_id.clone(), format!("{ip}:{port}"), tm));
-            }
+            out.push((h.host_id.clone(), std::net::SocketAddrV4::new(ip, port), tm));
         }
     }
     out
@@ -1318,18 +1330,23 @@ async fn hub_meter_fetch(st: &HubAppState, host: Option<&str>, path_and_query: S
         Some(h) => targets.into_iter().find(|(id, _, _)| id.eq_ignore_ascii_case(h)),
         None => targets.into_iter().next(),
     };
-    let Some((_, authority, _)) = target else {
+    let Some((_, addr, _)) = target else {
         return json_resp(404, json!({ "error": "No token meter is reported for that host." }));
     };
-    let url = format!("http://{authority}{path_and_query}");
+    let url = format!("http://{addr}{path_and_query}");
     let res = tokio::task::spawn_blocking(move || {
-        ureq::AgentBuilder::new()
+        use std::io::Read;
+        let resp = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(5))
+            .redirects(0)
             .build()
             .get(&url)
             .call()
-            .ok()
-            .and_then(|r| r.into_json::<Value>().ok())
+            .ok()?;
+        if resp.status() != 200 {
+            return None;
+        }
+        serde_json::from_reader::<_, Value>(resp.into_reader().take(METER_MAX_RESPONSE_BYTES)).ok()
     })
     .await
     .ok()
@@ -1808,6 +1825,22 @@ async fn hub_internal_ingest(
 
     let ack = st.hub.ingest_remote(payload, &peer_ip);
     json_resp(200, serde_json::to_value(ack).unwrap())
+}
+
+#[cfg(test)]
+mod meter_target_tests {
+    use super::observed_tailnet_ipv4;
+
+    #[test]
+    fn only_tailnet_ipv4_from_observed_url() {
+        assert_eq!(observed_tailnet_ipv4("http://100.64.0.7:9422").map(|i| i.to_string()), Some("100.64.0.7".into()));
+        assert_eq!(observed_tailnet_ipv4("http://100.127.255.1:9422").map(|i| i.to_string()), Some("100.127.255.1".into()));
+        assert!(observed_tailnet_ipv4("http://100.128.0.1:9422").is_none());
+        assert!(observed_tailnet_ipv4("http://127.0.0.1:9422").is_none());
+        assert!(observed_tailnet_ipv4("http://169.254.169.254:80").is_none());
+        assert!(observed_tailnet_ipv4("http://100.64.0.7@evil.example:9422").is_none());
+        assert!(observed_tailnet_ipv4("https://100.64.0.7:9422").is_none());
+    }
 }
 
 #[cfg(test)]
