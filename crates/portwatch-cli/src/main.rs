@@ -14,6 +14,7 @@ use portwatch_core::config::{AgentConfig, HubConfig};
 use portwatch_core::delta::DeltaRingBuffer;
 use portwatch_core::*;
 use portwatch_hub::HubService;
+use portwatch_meter::{Meter, MeterHost};
 use portwatch_win::control::execute_internal_ctrl_break;
 use portwatch_win::eventlog::*;
 use portwatch_win::tailscale::detect_tailscale_ipv4_fast;
@@ -121,8 +122,31 @@ fn main() {
                 }
             }
         }
+        "meter" => {
+            let (cfg_path, _) = parse_cli_flags(&args[2..], r"C:\ProgramData\PortWatch\agent.toml");
+            let cfg = AgentConfig::load_from_file(&cfg_path).unwrap_or_else(|e| {
+                eprintln!("[PortWatch Meter] Config error: {e}");
+                std::process::exit(1);
+            });
+            let Some(tm) = cfg.token_meter else {
+                eprintln!("[PortWatch Meter] {} has no [token_meter] section.", cfg_path.display());
+                std::process::exit(1);
+            };
+            // Drop --config/-c and its value; the meter CLI parses the rest.
+            let mut rest = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--config" || args[i] == "-c" {
+                    i += 2;
+                } else {
+                    rest.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            std::process::exit(portwatch_meter::cli::run(&rest, &tm));
+        }
         other => {
-            eprintln!("Unknown subcommand '{other}'. Expected: agent | hub | register-event-source");
+            eprintln!("Unknown subcommand '{other}'. Expected: agent | hub | meter | register-event-source");
             std::process::exit(1);
         }
     }
@@ -415,11 +439,13 @@ async fn bind_server_endpoints(
 struct AgentAppState {
     cfg: AgentConfig,
     boot_id: String,
-    collector: Mutex<WinCollector>,
+    collector: Arc<Mutex<WinCollector>>,
     latest_snapshot: RwLock<Snapshot>,
     local_deltas: Mutex<VecDeque<DeltaEvent>>,
     push_ring: Mutex<DeltaRingBuffer>,
     actions: LocalActionManager,
+    /// Optional llama.cpp token meter ([token_meter] in agent.toml).
+    meter: Option<Arc<Meter>>,
     replay_verifier: ReplayVerifier,
     allowed_hosts: Arc<RwLock<Vec<String>>>,
     bound_urls: Arc<RwLock<Vec<String>>>,
@@ -433,6 +459,26 @@ struct AgentAppState {
 /// Longest gap between full snapshots pushed to the hub while nothing changed and no hub
 /// UI is watching. Events, heartbeats and the change hash still go every poll.
 const FULL_SNAPSHOT_MAX_GAP_MS: i64 = 60_000;
+
+/// Gives the token meter the agent's Tailscale peer names and host-event path.
+struct AgentMeterHost {
+    collector: Arc<Mutex<WinCollector>>,
+}
+
+impl MeterHost for AgentMeterHost {
+    fn device_name(&self, ip: &str) -> Option<String> {
+        if is_loopback_ip(ip) {
+            return Some(serving_machine_name()).filter(|n| !n.is_empty());
+        }
+        self.collector.lock().unwrap().peer_name_for_ip(ip)
+    }
+    fn host_event(&self, event_type: &str, severity: &str, message: String) {
+        self.collector.lock().unwrap().queue_host_event(event_type, severity, message);
+    }
+    fn tailscale_ip(&self) -> Option<String> {
+        detect_tailscale_ipv4_fast()
+    }
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -493,11 +539,33 @@ async fn run_agent_server(
         );
     }
 
+    let collector = Arc::new(Mutex::new(collector));
+    let meter = match cfg.token_meter.clone().filter(|t| t.enabled) {
+        None => None,
+        Some(tm) => {
+            let host = Arc::new(AgentMeterHost { collector: Arc::clone(&collector) });
+            match Meter::new(tm, host, Arc::clone(&allowed_hosts), cfg.allow_lan) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    // Monitoring keeps running without the meter; say so where it is seen.
+                    let msg = format!("Token meter disabled: {e}");
+                    eprintln!("[PortWatch Agent] {msg}");
+                    collector.lock().unwrap().queue_host_event("TokenMeter", "warn", msg);
+                    None
+                }
+            }
+        }
+    };
+    if let Some(ref m) = meter {
+        tokio::spawn(portwatch_meter::supervisor::run(Arc::clone(m), shutdown_rx.clone()));
+    }
+
     let state = Arc::new(AgentAppState {
         actions: LocalActionManager::new(cfg.host_id.clone(), cfg.enable_event_log),
         cfg: cfg.clone(),
         boot_id,
-        collector: Mutex::new(collector),
+        meter,
+        collector,
         latest_snapshot: RwLock::new(initial_snap),
         local_deltas: Mutex::new(VecDeque::with_capacity(256)),
         push_ring: Mutex::new(DeltaRingBuffer::new(2000)),
@@ -543,10 +611,13 @@ async fn run_agent_server(
                 continue;
             }
 
-            let (snap, deltas) = {
+            let (mut snap, deltas) = {
                 let mut col = bg_state.collector.lock().unwrap();
                 col.collect(bg_state.hub_connected.load(Ordering::Relaxed))
             };
+            if let Some(ref m) = bg_state.meter {
+                snap.meta.token_meter = Some(m.status());
+            }
 
             if !deltas.is_empty() {
                 {
@@ -1684,6 +1755,7 @@ mod tests {
                 enable_etw: false,
                 enable_event_log: false,
                 host_colors: Default::default(),
+                token_meter: None,
             };
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);

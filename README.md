@@ -71,12 +71,42 @@ machine you're on. Set them per config file:
 or with `PORTWATCH_HOST_COLORS`. Presets: cyan, green, yellow, blue, red, magenta; unlisted
 machines are magenta.
 
+### Token meter (optional)
+The agent can meter a local llama.cpp server: a transparent HTTP/SSE proxy that records, for
+every completion request, token counts, timing, model, llama.cpp build (`system_fingerprint`),
+client machine (Tailscale name) and optional `X-Job-Name` / `X-Job-Item` tags into a local
+SQLite ledger, with paid-API cost equivalents and GPU electricity cost. Prompts, images,
+completions and `Authorization` headers are never stored or logged. No extra process: it runs
+inside the agent and is off unless `[token_meter]` is present.
+
+```toml
+[token_meter]
+db_path = 'C:\path\on\local\disk\usage_ledger.db'   # local disk, not a network share
+# listen_port = 9931          # the port clients already use
+# fallback_port = 9932
+# upstream_url = "http://127.0.0.1:9931"
+# gpu_watts = 500
+# electricity_usd_per_kwh = 0.15
+```
+
+Set llama.cpp to listen on `127.0.0.1:9931`. The meter then binds `<tailscale-ip>:9931`, so
+clients need no change and cannot bypass it. It binds only while llama.cpp answers on loopback.
+If llama.cpp is still on the Tailscale address, the meter serves on `fallback_port` and raises
+a `token_meter_bypass` alert. Allow the listen port in the agent's Tailscale firewall rule.
+
+- `http://<host>:9931/meter/ui` scoreboard; `/meter/summary`, `/meter/runs`, `/meter/status`
+  JSON (Tailscale/localhost clients and allowlisted Host headers only).
+- `portwatch meter report --config agent.toml`, `portwatch meter rates [add ...]`,
+  `portwatch meter backfill --config agent.toml --log <file> --job <name> --model <id>
+  --build <build> --device <name> --start <UTC time>` to import runs logged before the meter.
+
 ## Layout
 | Path | Contents |
 |---|---|
 | `crates/portwatch-core` | Shared types, config, delta engine, HMAC auth, classification |
 | `crates/portwatch-win` | Win32 collectors (sockets, processes, ETW, Event Log, Tailscale), process and connection control |
 | `crates/portwatch-hub` | Hub state, SQLite history, alert engine |
+| `crates/portwatch-meter` | Optional llama.cpp token meter: proxy, ledger, pricing, `/meter` UI |
 | `crates/portwatch-cli` | `portwatch.exe`: agent and hub servers, actions, Windows service wrapper |
 | `ui/` | Embedded dashboard (vanilla JS/CSS) |
 | `deploy/` | Install and verification scripts |

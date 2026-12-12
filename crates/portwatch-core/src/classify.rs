@@ -166,6 +166,10 @@ pub fn extract_command_hint(name: &str, cmd: &str, port: Option<u16>) -> String 
     let stem = n.strip_suffix(".exe").unwrap_or(&n);
 
     if stem == "portwatch" {
+        // Default token-meter ports ([token_meter] listen_port / fallback_port).
+        if matches!(port, Some(9931) | Some(9932)) {
+            return "PortWatch token meter (llama.cpp proxy)".to_string();
+        }
         return "PortWatch v2 (Rust)".to_string();
     }
     if is_ai_server(name, cmd) {

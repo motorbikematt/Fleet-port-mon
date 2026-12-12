@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token meter</title>
+<style>
+  :root { color-scheme: dark; --bg:#0d1117; --fg:#e6edf3; --dim:#8b949e; --line:#30363d; --acc:#3fb950; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:12px; background:var(--bg); color:var(--fg);
+         font: 14px/1.4 ui-monospace, Consolas, monospace; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  h2 { font-size:15px; margin:20px 0 6px; color:var(--acc); }
+  .dim { color:var(--dim); }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:8px; margin-top:10px; }
+  .card { border:1px solid var(--line); border-radius:6px; padding:8px; }
+  .card b { display:block; font-size:18px; }
+  .wrap { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:520px; }
+  th, td { border-bottom:1px solid var(--line); padding:4px 6px; text-align:right; white-space:nowrap; }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--dim); font-weight:normal; }
+  select { background:var(--bg); color:var(--fg); border:1px solid var(--line); padding:2px 4px; }
+</style>
+</head>
+<body>
+<h1>Token meter</h1>
+<div class="dim" id="status">loading...</div>
+<div>pricing: <select id="mode"><option value="current">current rates</option><option value="historical">historical rates</option></select></div>
+<div class="cards" id="cards"></div>
+<h2>By job</h2><div class="wrap"><table id="byJob"></table></div>
+<h2>By device</h2><div class="wrap"><table id="byDevice"></table></div>
+<h2>By model</h2><div class="wrap"><table id="byModel"></table></div>
+<h2>By llama.cpp build</h2><div class="wrap"><table id="byBuild"></table></div>
+<h2>Recent requests</h2><div class="wrap"><table id="runs"></table></div>
+<script src="/meter/ui.js"></script>
+</body>
+</html>

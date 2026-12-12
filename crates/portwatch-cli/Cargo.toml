@@ -11,6 +11,7 @@ path = "src/main.rs"
 portwatch-core = { path = "../portwatch-core" }
 portwatch-win = { path = "../portwatch-win" }
 portwatch-hub = { path = "../portwatch-hub" }
+portwatch-meter = { path = "../portwatch-meter" }
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true

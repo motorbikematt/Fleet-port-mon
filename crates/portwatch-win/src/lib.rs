@@ -82,6 +82,9 @@ pub struct WinCollector {
     svc_cache: ServicePidCache,
     phase_stats: PhaseAccumulator,
     ts_ip: TailscaleIpWatch,
+    /// Host events raised outside the collector (e.g. by the token meter), emitted on the next
+    /// collect as (event_type, severity, message).
+    pending_host_events: Vec<(String, String, String)>,
 }
 
 /// How often this machine's own Tailscale IPv4 is re-read. Tailnet IPs are fixed, so the
@@ -198,6 +201,7 @@ impl WinCollector {
             svc_cache: ServicePidCache::new(30_000),
             phase_stats: PhaseAccumulator::default(),
             ts_ip: TailscaleIpWatch::default(),
+            pending_host_events: Vec::new(),
         }
     }
 
@@ -231,6 +235,15 @@ impl WinCollector {
         let name = if !p.host_name.is_empty() { &p.host_name } else { &p.dns_name };
         let short = name.split('.').next().unwrap_or("");
         (!short.is_empty()).then(|| short.to_string())
+    }
+
+    /// Queues a host-level event for the next `collect`, which writes it to the Windows Event
+    /// Log and emits it as a delta (so the hub can alert on it).
+    pub fn queue_host_event(&mut self, event_type: &str, severity: &str, message: String) {
+        if self.pending_host_events.len() < 64 {
+            self.pending_host_events
+                .push((event_type.to_string(), severity.to_string(), message));
+        }
     }
 
     pub fn collect(&mut self, hub_connected: bool) -> (Snapshot, Vec<DeltaEvent>) {
@@ -836,6 +849,7 @@ impl WinCollector {
                     .unwrap_or(1),
                 ts: now_ms,
                 collect_stats: Some(collect_stats),
+                token_meter: None,
             },
             summary,
             services,
@@ -854,6 +868,15 @@ impl WinCollector {
             // delta push) a hub alert. Never only a log line nobody reads.
             let _ = eventlog::write_windows_event(severity, eventlog::EVENT_ID_ALERT_TRIGGERED, &msg);
             deltas.push(self.delta_engine.host_event(now_ms, "TailscaleIpChanged", severity, msg));
+        }
+        for (event_type, severity, msg) in std::mem::take(&mut self.pending_host_events) {
+            let id = if severity == "warn" {
+                eventlog::EVENT_ID_ALERT_TRIGGERED
+            } else {
+                eventlog::EVENT_ID_SERVICE_LIFECYCLE
+            };
+            let _ = eventlog::write_windows_event(&severity, id, &msg);
+            deltas.push(self.delta_engine.host_event(now_ms, &event_type, &severity, msg));
         }
         (snapshot, deltas)
     }

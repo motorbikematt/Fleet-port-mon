@@ -4,6 +4,7 @@ members = [
     "crates/portwatch-core",
     "crates/portwatch-win",
     "crates/portwatch-hub",
+    "crates/portwatch-meter",
     "crates/portwatch-cli",
 ]
 

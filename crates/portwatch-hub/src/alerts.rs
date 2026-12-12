@@ -116,6 +116,26 @@ impl AlertEngine {
                         fired.push(rec);
                     }
                 }
+                "TokenMeterBypass" if ev.severity == "warn" => {
+                    let key = format!("{}:tokenmeter", ev.host_id);
+                    if !self.allow_key(&key, ev.ts) {
+                        continue;
+                    }
+                    let title = format!("[{}] llama.cpp traffic is bypassing the token meter", ev.host_id);
+                    if let Some(rec) = self.emit_alert(
+                        db,
+                        ev.ts,
+                        &ev.host_id,
+                        "token_meter_bypass",
+                        "warn",
+                        None,
+                        None,
+                        &title,
+                        &ev.summary,
+                    ) {
+                        fired.push(rec);
+                    }
+                }
                 "AgentExited" => {
                     let pname = ev.process_name.as_deref().unwrap_or("");
                     if !self.watched_lower.contains(&pname.to_ascii_lowercase()) {

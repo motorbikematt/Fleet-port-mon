@@ -572,6 +572,7 @@ mod tests {
                 cpu_count: 16,
                 ts,
                 collect_stats: None,
+                token_meter: None,
             },
             summary: SnapshotSummary::default(),
             services,

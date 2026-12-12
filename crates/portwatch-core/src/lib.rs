@@ -54,6 +54,22 @@ pub struct SnapshotMeta {
     /// Per-phase collection timing since the collector started (microseconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collect_stats: Option<CollectPhaseStats>,
+    /// Token meter state, present only when `[token_meter]` is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_meter: Option<TokenMeterStatus>,
+}
+
+/// Small token-meter summary carried in the snapshot (no request content, numbers only).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenMeterStatus {
+    /// "inline" (meter owns the client port), "fallback" (llama still on it), "waiting".
+    pub mode: String,
+    pub listening: bool,
+    pub port: Option<u16>,
+    pub upstream_ok: bool,
+    #[serde(rename = "requests24h")]
+    pub requests_24h: u64,
 }
 
 /// Where each collection's time goes: last, average and max per phase, in microseconds.

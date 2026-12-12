@@ -31,6 +31,84 @@ pub struct AgentConfig {
     /// yellow, blue, red, magenta. Merged with the `PORTWATCH_HOST_COLORS` environment variable.
     #[serde(default)]
     pub host_colors: BTreeMap<String, String>,
+    /// Optional `[token_meter]` table: meters llama.cpp traffic through this agent.
+    /// Absent means the feature is off and costs nothing.
+    #[serde(default)]
+    pub token_meter: Option<TokenMeterConfig>,
+}
+
+/// `[token_meter]` in agent.toml. The meter listens on `listen_host:listen_port` (default: this
+/// machine's Tailscale IPv4) and forwards to `upstream_url`, where llama.cpp listens on loopback.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenMeterConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Address to listen on; default is this machine's Tailscale IPv4.
+    #[serde(default)]
+    pub listen_host: Option<String>,
+    #[serde(default = "default_meter_listen_port")]
+    pub listen_port: u16,
+    /// Port used while llama.cpp still listens on the Tailscale address itself.
+    #[serde(default = "default_meter_fallback_port")]
+    pub fallback_port: u16,
+    #[serde(default = "default_meter_upstream")]
+    pub upstream_url: String,
+    /// SQLite ledger path. Must be on a local disk (WAL does not work over a network share).
+    #[serde(default = "default_meter_db_path")]
+    pub db_path: String,
+    #[serde(default = "default_meter_gpu_watts")]
+    pub gpu_watts: f64,
+    #[serde(default = "default_meter_kwh_price")]
+    pub electricity_usd_per_kwh: f64,
+    /// Release the listen port after the upstream has been down this long, so a llama.cpp
+    /// restarted on the Tailscale address can still bind it.
+    #[serde(default = "default_meter_release_secs")]
+    pub release_after_secs: u64,
+    /// Largest request body buffered for metering (base64 images make these big).
+    #[serde(default = "default_meter_max_request_mb")]
+    pub max_request_mb: u64,
+}
+
+impl Default for TokenMeterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen_host: None,
+            listen_port: default_meter_listen_port(),
+            fallback_port: default_meter_fallback_port(),
+            upstream_url: default_meter_upstream(),
+            db_path: default_meter_db_path(),
+            gpu_watts: default_meter_gpu_watts(),
+            electricity_usd_per_kwh: default_meter_kwh_price(),
+            release_after_secs: default_meter_release_secs(),
+            max_request_mb: default_meter_max_request_mb(),
+        }
+    }
+}
+
+fn default_meter_listen_port() -> u16 {
+    9931
+}
+fn default_meter_fallback_port() -> u16 {
+    9932
+}
+fn default_meter_upstream() -> String {
+    "http://127.0.0.1:9931".to_string()
+}
+fn default_meter_db_path() -> String {
+    r"C:\ProgramData\PortWatch\usage_ledger.db".to_string()
+}
+fn default_meter_gpu_watts() -> f64 {
+    500.0
+}
+fn default_meter_kwh_price() -> f64 {
+    0.15
+}
+fn default_meter_release_secs() -> u64 {
+    60
+}
+fn default_meter_max_request_mb() -> u64 {
+    64
 }
 
 impl Default for AgentConfig {
@@ -48,6 +126,7 @@ impl Default for AgentConfig {
             enable_etw: true,
             enable_event_log: true,
             host_colors: merge_host_colors(BTreeMap::new()),
+            token_meter: None,
         }
     }
 }
