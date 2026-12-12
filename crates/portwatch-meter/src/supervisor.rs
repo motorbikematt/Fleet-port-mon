@@ -8,7 +8,8 @@
 //! - **waiting**: neither answers (llama.cpp stopped, or Tailscale not up yet). Nothing bound.
 //!
 //! Inline releases the port after the upstream has been down `release_after_secs`, so a
-//! llama.cpp restarted on the Tailscale address can still bind it.
+//! llama.cpp restarted on the Tailscale address can still bind it. Fallback likewise keeps its
+//! port through short probe failures.
 
 use crate::proxy::{self, authority_of, probe_health, HttpClient, ProxyState};
 use crate::Meter;
@@ -136,17 +137,27 @@ impl Supervisor {
             State::Fallback(l) => {
                 if probe_health(&self.client, &upstream).await {
                     l.close();
+                    self.down_since = None;
                     if self.go_inline(&main_addr, &upstream).await {
                         return;
                     }
                     // Port still held (llama.cpp moved but the old socket lingers): retry later.
                     self.meter.set_state("waiting", None, true);
                 } else if probe_health(&self.client, &main_addr).await {
+                    self.down_since = None;
                     self.meter.set_state("fallback", Some(l.addr.port()), true);
                     self.state = State::Fallback(l);
                 } else {
-                    l.close();
-                    self.meter.set_state("waiting", None, false);
+                    // Same hysteresis as inline: one missed probe does not drop the port.
+                    let since = *self.down_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_secs(cfg.release_after_secs) {
+                        l.close();
+                        self.down_since = None;
+                        self.meter.set_state("waiting", None, false);
+                    } else {
+                        self.meter.set_state("fallback", Some(l.addr.port()), false);
+                        self.state = State::Fallback(l);
+                    }
                 }
             }
             State::Waiting => {
@@ -158,6 +169,7 @@ impl Supervisor {
                 if probe_health(&self.client, &main_addr).await {
                     if let Some(l) = self.bind(&fb_addr, &main_addr).await {
                         self.meter.set_state("fallback", Some(l.addr.port()), true);
+                        self.down_since = None;
                         self.meter.raise(
                             "TokenMeterBypass",
                             "warn",

@@ -39,9 +39,11 @@ pub fn new_client() -> HttpClient {
     let mut conn = HttpConnector::new();
     conn.set_nodelay(true);
     conn.set_connect_timeout(Some(Duration::from_secs(5)));
-    // No request timeout: long generations are legitimate.
+    // No request timeout: long generations are legitimate. Idle pooled connections are
+    // dropped before llama.cpp's own 5 s keep-alive closes them, so a request never goes out
+    // on a connection the server is closing (which would surface as a spurious 502).
     Client::builder(TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(2))
         .pool_max_idle_per_host(4)
         .build(conn)
 }
