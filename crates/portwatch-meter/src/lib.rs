@@ -32,6 +32,8 @@ pub trait MeterHost: Send + Sync + 'static {
     fn host_event(&self, event_type: &str, severity: &str, message: String);
     /// This machine's Tailscale IPv4, if the interface is up.
     fn tailscale_ip(&self) -> Option<String>;
+    /// A guard refused a request (the host rate-limits and logs it).
+    fn request_rejected(&self, rec: portwatch_core::reject::RejectionRecord);
 }
 
 pub struct Meter {

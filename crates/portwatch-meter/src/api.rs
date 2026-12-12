@@ -3,7 +3,7 @@
 
 use crate::db::RunFilter;
 use crate::pricing::PriceMode;
-use crate::proxy::{client_ip_allowed, ProxyState};
+use crate::proxy::{client_ip_allowed, rejected, ProxyState};
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -31,19 +31,22 @@ fn json_resp(status: StatusCode, v: Value) -> Response {
 
 fn guard(st: &ProxyState, peer: &SocketAddr, headers: &HeaderMap) -> Result<(), Response> {
     if client_ip_allowed(peer, st.meter.allow_lan).is_none() {
-        return Err(json_resp(
-            StatusCode::FORBIDDEN,
-            json!({ "error": "Access restricted to Tailscale and localhost clients." }),
+        return Err(rejected(
+            json_resp(StatusCode::FORBIDDEN, json!({ "error": "Access restricted to Tailscale and localhost clients." })),
+            "source IP is not Tailscale or localhost",
         ));
     }
     let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
-        return Err(json_resp(StatusCode::BAD_REQUEST, json!({ "error": "Missing Host header." })));
+        return Err(rejected(
+            json_resp(StatusCode::BAD_REQUEST, json!({ "error": "Missing Host header." })),
+            "missing Host header",
+        ));
     };
     let allowed = st.meter.allowed_hosts.read().unwrap().clone();
     if !host_matches_allowlist(host, &allowed) {
-        return Err(json_resp(
-            StatusCode::FORBIDDEN,
-            json!({ "error": "Host header rejected (DNS-rebinding protection)." }),
+        return Err(rejected(
+            json_resp(StatusCode::FORBIDDEN, json!({ "error": "Host header rejected (DNS-rebinding protection)." })),
+            "Host header not allowed (DNS-rebinding protection)",
         ));
     }
     Ok(())

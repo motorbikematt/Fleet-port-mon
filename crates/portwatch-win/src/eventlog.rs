@@ -11,6 +11,8 @@ pub const EVENT_ID_CHALLENGE_ISSUED: u32 = 3001;
 pub const EVENT_ID_PROCESS_TERMINATED: u32 = 3002;
 pub const EVENT_ID_ACTION_BLOCKED: u32 = 3003;
 pub const EVENT_ID_CONNECTION_CLOSED: u32 = 3004;
+/// A guard refused an HTTP request (rate-limited per source IP and reason).
+pub const EVENT_ID_REQUEST_REJECTED: u32 = 3005;
 pub const EVENT_ID_ALERT_TRIGGERED: u32 = 4001;
 
 /// Registers `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\PortWatch`

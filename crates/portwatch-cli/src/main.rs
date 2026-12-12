@@ -12,6 +12,7 @@ use portwatch_core::auth::*;
 use portwatch_core::classify::{is_loopback_ip, is_tailscale_ip, strip_v6_mapped};
 use portwatch_core::config::{AgentConfig, HubConfig};
 use portwatch_core::delta::DeltaRingBuffer;
+use portwatch_core::reject::{format_rejection, RejectLimiter, Rejection, RejectionRecord};
 use portwatch_core::*;
 use portwatch_hub::HubService;
 use portwatch_meter::{Meter, MeterHost};
@@ -225,16 +226,85 @@ fn static_resp(content_type: &'static str, body: &'static str) -> Response {
         .into_response()
 }
 
+/// A guard refusal: the usual JSON error plus a `Rejection` marker, which `log_rejections`
+/// turns into a rate-limited Event Log 3005 line and a `RequestRejected` history event.
+fn reject(status: u16, reason: &'static str, detail: Option<String>, val: Value) -> Response {
+    let mut r = json_resp(status, val);
+    r.extensions_mut().insert(Rejection { reason, detail });
+    r
+}
+
 fn check_client_ip_allowed(peer: SocketAddr, allow_lan: bool) -> Result<String, Response> {
     let ip_raw = peer.ip().to_string();
     let ip = strip_v6_mapped(&ip_raw).to_string();
     if !allow_lan && !is_loopback_ip(&ip) && !is_tailscale_ip(&ip) {
-        return Err(json_resp(
+        return Err(reject(
             403,
+            "source IP is not Tailscale or localhost",
+            None,
             json!({ "error": "Access restricted to Tailscale and localhost clients." }),
         ));
     }
     Ok(ip)
+}
+
+/// Logs guard rejections (rate-limited per source IP and reason). Only the method, path,
+/// source IP and Host header are used; bodies and other headers are never read.
+struct RejectLog {
+    limiter: Mutex<RejectLimiter>,
+    peer_name: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    sink: Box<dyn Fn(String) + Send + Sync>,
+}
+
+impl RejectLog {
+    /// Event Log 3005 on this machine (when enabled) plus a `RequestRejected` history event,
+    /// which reaches the hub's History tab with the next push.
+    fn for_collector(collector: Arc<Mutex<WinCollector>>, write_event_log: bool) -> Arc<Self> {
+        let names = Arc::clone(&collector);
+        Arc::new(Self {
+            limiter: Mutex::new(RejectLimiter::default()),
+            peer_name: Box::new(move |ip| {
+                if is_loopback_ip(ip) {
+                    Some(serving_machine_name()).filter(|n| !n.is_empty())
+                } else {
+                    names.lock().unwrap().peer_name_for_ip(ip)
+                }
+            }),
+            sink: Box::new(move |msg| {
+                if write_event_log {
+                    let _ = write_windows_event("warn", EVENT_ID_REQUEST_REJECTED, &msg);
+                }
+                collector.lock().unwrap().queue_history_event("RequestRejected", "warn", msg);
+            }),
+        })
+    }
+
+    fn record(self: &Arc<Self>, rec: RejectionRecord) {
+        let admitted = self.limiter.lock().unwrap().admit(&rec.ip, &rec.reason, now_unix_ms());
+        let Some(suppressed) = admitted else { return };
+        let me = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let name = (me.peer_name)(&rec.ip);
+            (me.sink)(format_rejection(&rec, name.as_deref(), suppressed));
+        });
+    }
+}
+
+async fn log_rejections(
+    State(log): State<Arc<RejectLog>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let method = req.method().to_string();
+    let path = req.uri().path().to_string();
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).map(String::from);
+    let resp = next.run(req).await;
+    if let Some(r) = resp.extensions().get::<Rejection>() {
+        let ip = peer.map(|p| strip_v6_mapped(&p.ip().to_string()).to_string()).unwrap_or_default();
+        log.record(RejectionRecord { method, path, ip, host, reason: r.reason.to_string(), detail: r.detail.clone() });
+    }
+    resp
 }
 
 /// The machine serving this UI, as Windows names it (e.g. "MYDESKTOP").
@@ -267,11 +337,13 @@ fn attach_viewer(
 fn check_static_host_guard(headers: &HeaderMap, allowed_hosts: &[String]) -> Result<(), Response> {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     let Some(h) = host else {
-        return Err(json_resp(400, json!({ "error": "Missing Host header." })));
+        return Err(reject(400, "missing Host header", None, json!({ "error": "Missing Host header." })));
     };
     if !host_matches_allowlist(h, allowed_hosts) {
-        return Err(json_resp(
+        return Err(reject(
             403,
+            "Host header not allowed (DNS-rebinding protection)",
+            None,
             json!({ "error": "Host header rejected (DNS-rebinding protection)." }),
         ));
     }
@@ -283,7 +355,7 @@ fn check_browser_api_guard(headers: &HeaderMap, allowed_hosts: &[String]) -> Res
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     let ui_hdr = headers.get(HEADER_UI_GUARD).and_then(|v| v.to_str().ok());
     verify_browser_api_security(host, origin, ui_hdr, allowed_hosts)
-        .map_err(|msg| json_resp(403, json!({ "error": msg })))
+        .map_err(|msg| reject(403, "browser API guard", Some(msg.to_string()), json!({ "error": msg })))
 }
 
 fn build_initial_allowed_hosts(cfg_host_id: &str, ts_ip: Option<&str>) -> Vec<String> {
@@ -460,9 +532,10 @@ struct AgentAppState {
 /// UI is watching. Events, heartbeats and the change hash still go every poll.
 const FULL_SNAPSHOT_MAX_GAP_MS: i64 = 60_000;
 
-/// Gives the token meter the agent's Tailscale peer names and host-event path.
+/// Gives the token meter the agent's Tailscale peer names, host-event path and rejection log.
 struct AgentMeterHost {
     collector: Arc<Mutex<WinCollector>>,
+    reject_log: Arc<RejectLog>,
 }
 
 impl MeterHost for AgentMeterHost {
@@ -477,6 +550,9 @@ impl MeterHost for AgentMeterHost {
     }
     fn tailscale_ip(&self) -> Option<String> {
         detect_tailscale_ipv4_fast()
+    }
+    fn request_rejected(&self, rec: RejectionRecord) {
+        self.reject_log.record(rec);
     }
 }
 
@@ -540,10 +616,14 @@ async fn run_agent_server(
     }
 
     let collector = Arc::new(Mutex::new(collector));
+    let reject_log = RejectLog::for_collector(Arc::clone(&collector), cfg.enable_event_log);
     let meter = match cfg.token_meter.clone().filter(|t| t.enabled) {
         None => None,
         Some(tm) => {
-            let host = Arc::new(AgentMeterHost { collector: Arc::clone(&collector) });
+            let host = Arc::new(AgentMeterHost {
+                collector: Arc::clone(&collector),
+                reject_log: Arc::clone(&reject_log),
+            });
             match Meter::new(tm, host, Arc::clone(&allowed_hosts), cfg.allow_lan) {
                 Ok(m) => Some(m),
                 Err(e) => {
@@ -711,7 +791,8 @@ async fn run_agent_server(
         .route("/api/actions/execute", post(agent_ui_execute))
         .route("/api/internal/actions/challenge", post(agent_internal_challenge))
         .route("/api/internal/actions/execute", post(agent_internal_execute))
-        .with_state(Arc::clone(&state));
+        .with_state(Arc::clone(&state))
+        .layer(axum::middleware::from_fn_with_state(reject_log, log_rejections));
 
     println!(
         "[PortWatch v2 Agent] PID {} listening on port {} (Tailscale + Localhost, 0 RTX VRAM)",
@@ -1017,7 +1098,7 @@ fn verify_agent_internal_hmac(
     let now_sec = now_unix_ms() / 1000;
     st.replay_verifier
         .verify(&st.cfg.shared_secret, method.as_str(), path, ts, nonce, sig, body, now_sec)
-        .map_err(|msg| json_resp(401, json!({ "error": msg })))?;
+        .map_err(|msg| reject(401, "bad or replayed HMAC signature", Some(msg.to_string()), json!({ "error": msg })))?;
 
     let viewer_ip = headers
         .get("x-pw-viewer-ip")
@@ -1107,7 +1188,7 @@ async fn agent_internal_execute(
 struct HubAppState {
     cfg: HubConfig,
     hub: Arc<HubService>,
-    local_collector: Mutex<WinCollector>,
+    local_collector: Arc<Mutex<WinCollector>>,
     local_actions: LocalActionManager,
     allowed_hosts: Arc<RwLock<Vec<String>>>,
     bound_urls: Arc<RwLock<Vec<String>>>,
@@ -1184,11 +1265,13 @@ async fn run_hub_server(
     }
 
     let bound_urls = Arc::new(RwLock::new(Vec::new()));
+    let local_collector = Arc::new(Mutex::new(local_collector));
+    let reject_log = RejectLog::for_collector(Arc::clone(&local_collector), cfg.enable_event_log);
     let state = Arc::new(HubAppState {
         local_actions: LocalActionManager::new(cfg.host_id.clone(), cfg.enable_event_log),
         cfg: cfg.clone(),
         hub: Arc::clone(&hub),
-        local_collector: Mutex::new(local_collector),
+        local_collector,
         allowed_hosts: Arc::clone(&allowed_hosts),
         bound_urls: Arc::clone(&bound_urls),
     });
@@ -1237,7 +1320,8 @@ async fn run_hub_server(
         .route("/api/token-meter/hosts", get(hub_meter_hosts))
         .route("/api/token-meter/summary", get(hub_meter_summary))
         .route("/api/token-meter/runs", get(hub_meter_runs))
-        .with_state(Arc::clone(&state));
+        .with_state(Arc::clone(&state))
+        .layer(axum::middleware::from_fn_with_state(reject_log, log_rejections));
 
     println!(
         "[PortWatch v2 Hub] PID {} listening on port {} (DB: {})",
@@ -1331,7 +1415,12 @@ async fn hub_meter_fetch(st: &HubAppState, host: Option<&str>, path_and_query: S
         None => targets.into_iter().next(),
     };
     let Some((_, addr, _)) = target else {
-        return json_resp(404, json!({ "error": "No token meter is reported for that host." }));
+        return reject(
+            404,
+            "unknown token-meter host",
+            host.map(String::from),
+            json!({ "error": "No token meter is reported for that host." }),
+        );
     };
     let url = format!("http://{addr}{path_and_query}");
     let res = tokio::task::spawn_blocking(move || {
@@ -1511,7 +1600,16 @@ async fn hub_snapshot(
             200,
             attach_viewer(serde_json::to_value(snap).unwrap(), &viewer_ip, peer_name, "hub", &st.cfg.host_colors),
         ),
-        None => json_resp(404, json!({ "error": "Requested host snapshot not available yet." })),
+        None => {
+            let body = json!({ "error": "Requested host snapshot not available yet." });
+            match q.host.as_deref().filter(|h| !h.is_empty()) {
+                // An enrolled host without a snapshot yet is normal; an unknown name is logged.
+                Some(h) if !st.hub.list_hosts().iter().any(|x| x.host_id == h) => {
+                    reject(404, "unknown host", Some(h.to_string()), body)
+                }
+                _ => json_resp(404, body),
+            }
+        }
     }
 }
 
@@ -1657,7 +1755,12 @@ async fn hub_challenge(
         }
     } else {
         let Some(agent_url) = st.hub.get_remote_agent_url(&target_host) else {
-            return json_resp(404, json!({ "error": format!("Remote host '{target_host}' is not connected.") }));
+            return reject(
+                404,
+                "action for unknown or disconnected host",
+                Some(target_host.clone()),
+                json!({ "error": format!("Remote host '{target_host}' is not connected.") }),
+            );
         };
         let hub_clone = Arc::clone(&st.hub);
         let viewer_clone = viewer_ip.clone();
@@ -1732,7 +1835,12 @@ async fn hub_execute(
         }
     } else {
         let Some(agent_url) = st.hub.get_remote_agent_url(&target_host) else {
-            return json_resp(404, json!({ "error": format!("Remote host '{target_host}' is not connected.") }));
+            return reject(
+                404,
+                "action for unknown or disconnected host",
+                Some(target_host.clone()),
+                json!({ "error": format!("Remote host '{target_host}' is not connected.") }),
+            );
         };
         let hub_clone = Arc::clone(&st.hub);
         let target_clone = target_host.clone();
@@ -1816,7 +1924,7 @@ async fn hub_internal_ingest(
         &body,
         now_sec,
     ) {
-        return json_resp(401, json!({ "error": msg }));
+        return reject(401, "bad or replayed HMAC signature", Some(msg.to_string()), json!({ "error": msg }));
     }
 
     let Ok(payload) = serde_json::from_slice::<IngestPayload>(&body) else {
@@ -1825,6 +1933,63 @@ async fn hub_internal_ingest(
 
     let ack = st.hub.ingest_remote(payload, &peer_ip);
     json_resp(200, serde_json::to_value(ack).unwrap())
+}
+
+#[cfg(test)]
+mod reject_log_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guard_rejections_are_logged_once_per_window() {
+        let got: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&got);
+        let log = Arc::new(RejectLog {
+            limiter: Mutex::new(RejectLimiter::default()),
+            peer_name: Box::new(|_| Some("host-a".into())),
+            sink: Box::new(move |m| sink.lock().unwrap().push(m)),
+        });
+        let allowed = vec!["127.0.0.1".to_string()];
+        let app = Router::new()
+            .route(
+                "/guarded",
+                get(move |headers: HeaderMap| {
+                    let allowed = allowed.clone();
+                    async move {
+                        match check_static_host_guard(&headers, &allowed) {
+                            Err(r) => r,
+                            Ok(()) => json_resp(200, json!({ "ok": true })),
+                        }
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(Arc::clone(&log), log_rejections));
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+        let codes = tokio::task::spawn_blocking(move || {
+            let agent = ureq::AgentBuilder::new().build();
+            let mut codes = Vec::new();
+            for host in ["evil.example", "evil.example", "evil.example", "127.0.0.1"] {
+                let r = agent.get(&format!("http://{addr}/guarded?token=SECRET")).set("Host", host).call();
+                codes.push(match r {
+                    Ok(resp) => resp.status(),
+                    Err(ureq::Error::Status(c, _)) => c,
+                    Err(_) => 0,
+                });
+            }
+            codes
+        })
+        .await
+        .unwrap();
+        assert_eq!(codes, vec![403, 403, 403, 200]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let lines = got.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("Rejected GET /guarded from 127.0.0.1 (host-a) (Host: evil.example): Host header not allowed"), "{}", lines[0]);
+        assert!(!lines[0].contains("SECRET"));
+    }
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ pub mod classify;
 pub mod config;
 pub mod delta;
 pub mod redact;
+pub mod reject;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

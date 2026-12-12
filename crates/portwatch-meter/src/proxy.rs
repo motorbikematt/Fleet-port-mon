@@ -21,6 +21,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use portwatch_core::auth::host_matches_allowlist;
 use portwatch_core::classify::{is_loopback_ip, is_tailscale_ip, strip_v6_mapped};
+use portwatch_core::reject::{Rejection, RejectionRecord};
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -57,6 +58,7 @@ pub struct ProxyState {
 }
 
 pub fn router(state: ProxyState) -> Router {
+    let meter = Arc::clone(&state.meter);
     Router::new()
         .route("/meter/summary", get(api::summary))
         .route("/meter/runs", get(api::runs))
@@ -65,6 +67,38 @@ pub fn router(state: ProxyState) -> Router {
         .route("/meter/ui.js", get(api::ui_js))
         .fallback(proxy_handler)
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(meter, log_rejections))
+}
+
+/// Marks a guard refusal so `log_rejections` reports it to the host.
+pub(crate) fn rejected(mut resp: Response, reason: &'static str) -> Response {
+    resp.extensions_mut().insert(Rejection { reason, detail: None });
+    resp
+}
+
+/// Reports marked refusals to the host with method, path, source IP and Host only.
+async fn log_rejections(
+    State(meter): State<Arc<Meter>>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let method = req.method().to_string();
+    let path = req.uri().path().to_string();
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).map(String::from);
+    let resp = next.run(req).await;
+    if let Some(r) = resp.extensions().get::<Rejection>() {
+        let ip = peer.map(|p| strip_v6_mapped(&p.ip().to_string()).to_string()).unwrap_or_default();
+        meter.host().request_rejected(RejectionRecord {
+            method,
+            path,
+            ip,
+            host,
+            reason: r.reason.to_string(),
+            detail: r.detail.clone(),
+        });
+    }
+    resp
 }
 
 /// `host:port` from an `http://host:port[/]` URL.
@@ -389,7 +423,10 @@ async fn proxy_handler(
     req: Request,
 ) -> Response {
     let Some(client_ip) = client_ip_allowed(&peer, st.meter.allow_lan) else {
-        return error_json(StatusCode::FORBIDDEN, "Access restricted to Tailscale and localhost clients.");
+        return rejected(
+            error_json(StatusCode::FORBIDDEN, "Access restricted to Tailscale and localhost clients."),
+            "source IP is not Tailscale or localhost",
+        );
     };
     // DNS-rebinding protection, as on the PortWatch UI: only this machine's names/IPs.
     let host_ok = req
@@ -398,7 +435,10 @@ async fn proxy_handler(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|h| host_matches_allowlist(h, &st.meter.allowed_hosts.read().unwrap()));
     if !host_ok {
-        return error_json(StatusCode::FORBIDDEN, "Host header rejected (DNS-rebinding protection).");
+        return rejected(
+            error_json(StatusCode::FORBIDDEN, "Host header rejected (DNS-rebinding protection)."),
+            "Host header not allowed (DNS-rebinding protection)",
+        );
     }
     let started = Instant::now();
     let (mut parts, body) = req.into_parts();

@@ -4,12 +4,12 @@ use std::path::PathBuf;
 
 /// Generates a binary Win32 `RT_MESSAGETABLE` (Resource Type 11, ID 1) directly in Rust
 /// without requiring `mc.exe`, so Windows Event Viewer renders `%1` descriptions cleanly
-/// for Event IDs 1001, 2001, 3001..=3004, and 4001.
+/// for Event IDs 1001, 2001, 3001..=3005, and 4001.
 fn build_messagetable_bytes() -> Vec<u8> {
     let blocks: &[(u32, u32)] = &[
         (1001, 1001),
         (2001, 2001),
-        (3001, 3004),
+        (3001, 3005),
         (4001, 4001),
     ];
 

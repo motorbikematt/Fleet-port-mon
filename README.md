@@ -34,6 +34,10 @@ an audit log and the Windows Event Log, and work from the hub against any agent:
 - Secrets in command lines (API keys, tokens, passwords, JWTs) are masked before display or
   storage.
 - By default only localhost and Tailscale (`100.64.0.0/10`) clients are allowed.
+- Every refusal by these guards (source IP, `Host`, UI header, HMAC, unknown host) is logged as
+  Event Log 3005 on the machine that refused it and as a `RequestRejected` history event:
+  method, path without query, source IP and machine name, `Host` and reason. Logging is limited to one
+  line per source IP and reason every 5 minutes, and repeats are counted on the next line.
 
 ## Build
 Requires Rust (stable) and the Visual Studio Build Tools (MSVC + Windows SDK).
@@ -115,7 +119,7 @@ a `token_meter_bypass` alert. Allow the listen port in the agent's Tailscale fir
 
 ## Windows Event Log IDs
 1001 service lifecycle · 2001 port change · 3001 challenge issued · 3002 process terminated ·
-3003 action blocked · 3004 connection closed · 4001 alert triggered
+3003 action blocked · 3004 connection closed · 3005 request rejected · 4001 alert triggered
 
 ## License
 MIT. See [LICENSE](LICENSE).
