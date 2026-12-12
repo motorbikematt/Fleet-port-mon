@@ -200,6 +200,20 @@ async fn non_stream_text_and_vision_are_recorded_without_content() {
 }
 
 #[tokio::test]
+async fn foreign_host_header_is_rejected() {
+    let (m, _host, _dir) = meter("rebind", |_| {});
+    let (up, _) = serve("127.0.0.1:0", mock_llama(Arc::new(Notify::new()))).await;
+    let px = start_proxy(&m, up).await;
+    let client = proxy::new_client();
+    let req = axum::http::Request::get(format!("http://{px}/health"))
+        .header(header::HOST, "evil.example:9931")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(client.request(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert!(proxy::probe_health(&client, &px.to_string()).await, "loopback Host is accepted");
+}
+
+#[tokio::test]
 async fn sse_passes_through_live_and_records_from_timings() {
     let (m, _host, _dir) = meter("sse", |_| {});
     let gate = Arc::new(Notify::new());

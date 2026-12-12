@@ -62,6 +62,14 @@ impl Supervisor {
     async fn bind(&self, addr: &str, upstream: &str) -> Option<Listener> {
         let listener = TcpListener::bind(addr).await.ok()?;
         let local = listener.local_addr().ok()?;
+        {
+            // Clients address the meter by the IP it listens on; allow it as a Host header.
+            let ip = local.ip().to_string();
+            let mut ah = self.meter.allowed_hosts.write().unwrap();
+            if !ah.iter().any(|h| h.eq_ignore_ascii_case(&ip)) {
+                ah.push(ip);
+            }
+        }
         let (stop, mut rx) = watch::channel(false);
         let app = proxy::router(ProxyState {
             meter: Arc::clone(&self.meter),

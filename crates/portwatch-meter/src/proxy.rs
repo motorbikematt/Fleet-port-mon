@@ -19,6 +19,7 @@ use http_body::{Frame, SizeHint};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use portwatch_core::auth::host_matches_allowlist;
 use portwatch_core::classify::{is_loopback_ip, is_tailscale_ip, strip_v6_mapped};
 use serde_json::Value;
 use std::net::SocketAddr;
@@ -388,6 +389,15 @@ async fn proxy_handler(
     let Some(client_ip) = client_ip_allowed(&peer, st.meter.allow_lan) else {
         return error_json(StatusCode::FORBIDDEN, "Access restricted to Tailscale and localhost clients.");
     };
+    // DNS-rebinding protection, as on the PortWatch UI: only this machine's names/IPs.
+    let host_ok = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|h| host_matches_allowlist(h, &st.meter.allowed_hosts.read().unwrap()));
+    if !host_ok {
+        return error_json(StatusCode::FORBIDDEN, "Host header rejected (DNS-rebinding protection).");
+    }
     let started = Instant::now();
     let (mut parts, body) = req.into_parts();
     let path = parts.uri.path().to_string();
