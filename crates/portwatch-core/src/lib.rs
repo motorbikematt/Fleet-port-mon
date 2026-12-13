@@ -68,6 +68,30 @@ pub struct SnapshotMeta {
     /// Where this machine keeps PortWatch's records, for the dashboard's Logs panel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_info: Option<LogInfo>,
+    /// Host-only virtual network adapters (Hyper-V switch, WSL, Docker, VirtualBox, VMware).
+    /// `None` means the agent predates this field, so the hub must not read it as "no adapters".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_ifaces: Option<Vec<VirtualIface>>,
+}
+
+/// A host-only virtual network adapter: it links this machine to its own VMs, WSL or
+/// containers and is not reachable from other machines on the LAN.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VirtualIface {
+    /// Windows interface alias, e.g. `vEthernet (Default Switch)`. Stable across reboots,
+    /// unlike the subnet, so the hub keys its baseline on it.
+    pub name: String,
+    /// `Hyper-V`, `WSL`, `Docker`, `VirtualBox` or `VMware`.
+    pub kind: String,
+    pub addrs: Vec<IfaceAddr>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IfaceAddr {
+    pub ip: String,
+    pub prefix_len: u8,
 }
 
 /// Where PortWatch's records live on one machine. PortWatch writes no text log files: events
@@ -601,4 +625,7 @@ pub struct HostStatusSummary {
     /// Private LAN IPv4 addresses the host last reported.
     #[serde(default)]
     pub lan_ips: Vec<String>,
+    /// Host-only virtual adapters the host last reported (empty for older agents).
+    #[serde(default)]
+    pub virtual_ifaces: Vec<VirtualIface>,
 }

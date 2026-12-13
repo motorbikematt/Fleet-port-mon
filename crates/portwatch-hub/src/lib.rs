@@ -1,8 +1,10 @@
 pub mod alerts;
 pub mod db;
+pub mod vnet;
 
 use alerts::AlertEngine;
 use db::HubDatabase;
+use vnet::VnetWatch;
 use portwatch_core::auth::*;
 use portwatch_core::*;
 use portwatch_win::now_unix_ms;
@@ -41,6 +43,7 @@ pub struct HubService {
     pub auto_trust_initial_ports: bool,
     pub db: Arc<HubDatabase>,
     pub alerts: Arc<AlertEngine>,
+    pub vnet: VnetWatch,
     pub replay_verifier: ReplayVerifier,
     hosts: RwLock<HashMap<String, LiveHostRecord>>,
 }
@@ -64,6 +67,7 @@ impl HubService {
             auto_trust_initial_ports,
             db,
             alerts,
+            vnet: VnetWatch::new(),
             replay_verifier: ReplayVerifier::new(60, 4096),
             hosts: RwLock::new(HashMap::new()),
         })
@@ -83,6 +87,7 @@ impl HubService {
             auto_trust_initial_ports: true,
             db,
             alerts,
+            vnet: VnetWatch::new(),
             replay_verifier: ReplayVerifier::new(60, 4096),
             hosts: RwLock::new(HashMap::new()),
         })
@@ -117,9 +122,12 @@ impl HubService {
                 .seed_host_port_baseline(&self.local_host_id, &initial_ports, now_ms);
         }
 
+        self.vnet
+            .evaluate(&self.db, &self.alerts, &self.local_host_id, &snapshot, now_ms);
         if !deltas.is_empty() {
             let _ = self.db.insert_deltas(&deltas);
-            let _ = self.alerts.evaluate_deltas(&self.db, &deltas);
+            let is_guest = |h: &str, ip: &str| self.vnet.is_guest_ip(h, ip);
+            let _ = self.alerts.evaluate_deltas(&self.db, &deltas, &is_guest);
         }
 
         let mut guard = self.hosts.write().unwrap();
@@ -184,9 +192,14 @@ impl HubService {
             }
         }
 
+        if let Some(ref full_snap) = payload.full_snapshot {
+            self.vnet
+                .evaluate(&self.db, &self.alerts, &payload.host_id, full_snap, now_ms);
+        }
         if !payload.deltas.is_empty() {
             let _ = self.db.insert_deltas(&payload.deltas);
-            let _ = self.alerts.evaluate_deltas(&self.db, &payload.deltas);
+            let is_guest = |h: &str, ip: &str| self.vnet.is_guest_ip(h, ip);
+            let _ = self.alerts.evaluate_deltas(&self.db, &payload.deltas, &is_guest);
         }
 
         let host_id_for_ack = payload.host_id.clone();
@@ -298,6 +311,11 @@ impl HubService {
             .map(|r| {
                 let online = r.is_local || (now_ms - r.last_seen_ts <= self.heartbeat_timeout_ms);
                 let lan_ips = r.snapshot.as_ref().map(|s| s.meta.lan_ips.clone()).unwrap_or_default();
+                let virtual_ifaces = r
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.meta.virtual_ifaces.clone())
+                    .unwrap_or_default();
                 let (apps, conns, agents) = r
                     .snapshot
                     .as_ref()
@@ -324,6 +342,7 @@ impl HubService {
                     active_connections: conns,
                     active_agents: agents,
                     lan_ips,
+                    virtual_ifaces,
                 }
             })
             .collect();

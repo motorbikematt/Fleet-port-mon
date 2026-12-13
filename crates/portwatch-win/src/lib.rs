@@ -854,6 +854,7 @@ impl WinCollector {
         let tailscale_ip = self.ts_ip.ip.clone();
 
         mark("tsIp", &mut phases);
+        let (lan_ips, virtual_ifaces) = tailscale::detect_lan_and_virtual();
         let snapshot_hash = compute_snapshot_hash(&services, &agents);
         mark("hash", &mut phases);
         phases.push(("total", t0.elapsed().as_micros() as u64));
@@ -885,9 +886,10 @@ impl WinCollector {
                 ts: now_ms,
                 collect_stats: Some(collect_stats),
                 token_meter: None,
-                lan_ips: tailscale::detect_lan_ipv4s(),
+                lan_ips,
                 peer_names: self.peer_names(),
                 log_info: self.log_info.clone(),
+                virtual_ifaces: Some(virtual_ifaces),
             },
             summary,
             services,

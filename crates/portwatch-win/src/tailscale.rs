@@ -1,7 +1,7 @@
 use portwatch_core::classify::is_tailscale_ipv4;
-use portwatch_core::{TailscalePeerInfo, TailscaleSelfInfo};
+use portwatch_core::{IfaceAddr, TailscalePeerInfo, TailscaleSelfInfo, VirtualIface};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -28,10 +28,25 @@ extern "system" {
         pdwSize: *mut u32,
         bOrder: i32,
     ) -> u32;
+    fn GetBestInterface(dwDestAddr: u32, pdwBestIfIndex: *mut u32) -> u32;
+    fn ConvertInterfaceIndexToLuid(InterfaceIndex: u32, InterfaceLuid: *mut u64) -> u32;
+    fn ConvertInterfaceLuidToAlias(
+        InterfaceLuid: *const u64,
+        InterfaceAlias: *mut u16,
+        Length: usize,
+    ) -> u32;
+}
+
+/// One IPv4 address row: address, interface index, prefix length.
+#[derive(Clone, Copy)]
+struct AddrRow {
+    ip: Ipv4Addr,
+    if_index: u32,
+    prefix_len: u8,
 }
 
 /// Fast (< 0.1 ms, zero subprocess) native Win32 list of the host's IPv4 addresses.
-fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
+fn local_ipv4_rows() -> Vec<AddrRow> {
     let mut size: u32 = 0;
     unsafe {
         let _ = GetIpAddrTable(std::ptr::null_mut(), &mut size, 0);
@@ -54,30 +69,103 @@ fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
         .map(|i| {
             let row: MIB_IPADDRROW =
                 unsafe { std::ptr::read_unaligned(buf.as_ptr().add(4 + i * row_sz) as *const _) };
-            Ipv4Addr::from(row.dwAddr.to_ne_bytes())
+            AddrRow {
+                ip: Ipv4Addr::from(row.dwAddr.to_ne_bytes()),
+                if_index: row.dwIndex,
+                // dwMask is in network byte order like dwAddr.
+                prefix_len: u32::from_be_bytes(row.dwMask.to_ne_bytes()).count_ones() as u8,
+            }
         })
         .collect()
 }
 
+/// Windows interface alias for an interface index, e.g. `vEthernet (Default Switch)`.
+fn interface_alias(if_index: u32) -> Option<String> {
+    let mut luid: u64 = 0;
+    if unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) } != 0 {
+        return None;
+    }
+    // NDIS_IF_MAX_STRING_SIZE + 1 characters.
+    let mut buf = [0u16; 257];
+    if unsafe { ConvertInterfaceLuidToAlias(&luid, buf.as_mut_ptr(), buf.len()) } != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Interface index that carries the default route, if any. No packet is sent.
+fn default_route_if_index() -> Option<u32> {
+    let mut idx: u32 = 0;
+    let dest = u32::from_ne_bytes([8, 8, 8, 8]);
+    (unsafe { GetBestInterface(dest, &mut idx) } == 0).then_some(idx)
+}
+
+/// Kind of host-only virtual adapter, judged from the interface alias Windows gives it.
+/// `None` for anything else, including a Hyper-V *external* switch, which the caller
+/// screens out by the default route.
+pub fn classify_virtual_alias(alias: &str) -> Option<&'static str> {
+    let a = alias.to_ascii_lowercase();
+    if a.contains("wsl") {
+        Some("WSL")
+    } else if a.contains("docker") {
+        Some("Docker")
+    } else if a.contains("virtualbox") {
+        Some("VirtualBox")
+    } else if a.contains("vmware") || a.contains("vmnet") {
+        Some("VMware")
+    } else if a.starts_with("vethernet") {
+        Some("Hyper-V")
+    } else {
+        None
+    }
+}
+
 /// The active Tailscale IPv4 (`100.64.0.0/10`), if the interface is up.
 pub fn detect_tailscale_ipv4_fast() -> Option<String> {
-    local_ipv4_addrs()
+    local_ipv4_rows()
         .into_iter()
-        .map(|ip| ip.to_string())
+        .map(|r| r.ip.to_string())
         .find(|ip| is_tailscale_ipv4(ip))
 }
 
-/// Private LAN IPv4 addresses (10/8, 172.16/12, 192.168/16), sorted. Tailscale, loopback and
-/// link-local addresses are left out.
-pub fn detect_lan_ipv4s() -> Vec<String> {
-    let mut ips: Vec<String> = local_ipv4_addrs()
-        .into_iter()
-        .filter(|ip| ip.is_private())
-        .map(|ip| ip.to_string())
-        .collect();
-    ips.sort();
-    ips.dedup();
-    ips
+/// Private IPv4 addresses split into physical LAN addresses (sorted) and host-only virtual
+/// adapters (Hyper-V switch, WSL, Docker, VirtualBox, VMware). The adapter holding the
+/// default route always counts as LAN, so a Hyper-V external switch stays in the LAN list.
+pub fn detect_lan_and_virtual() -> (Vec<String>, Vec<VirtualIface>) {
+    let rows = local_ipv4_rows();
+    let default_if = default_route_if_index();
+    let mut lan: Vec<String> = Vec::new();
+    let mut virt: BTreeMap<String, VirtualIface> = BTreeMap::new();
+    let mut alias_cache: HashMap<u32, Option<String>> = HashMap::new();
+
+    for r in rows.iter().filter(|r| r.ip.is_private()) {
+        let alias = alias_cache
+            .entry(r.if_index)
+            .or_insert_with(|| interface_alias(r.if_index))
+            .clone();
+        let kind = match (&alias, default_if == Some(r.if_index)) {
+            (Some(a), false) => classify_virtual_alias(a),
+            _ => None,
+        };
+        match (kind, alias) {
+            (Some(kind), Some(name)) => {
+                let entry = virt.entry(name.clone()).or_insert_with(|| VirtualIface {
+                    name,
+                    kind: kind.to_string(),
+                    addrs: Vec::new(),
+                });
+                entry.addrs.push(IfaceAddr {
+                    ip: r.ip.to_string(),
+                    prefix_len: r.prefix_len,
+                });
+            }
+            _ => lan.push(r.ip.to_string()),
+        }
+    }
+    lan.sort();
+    lan.dedup();
+    (lan, virt.into_values().collect())
 }
 
 /// Shortest gap between refreshes triggered by an unknown Tailscale peer appearing.
@@ -231,5 +319,21 @@ impl TailscaleCache {
         if !map.is_empty() {
             self.peers = map;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_virtual_alias;
+
+    #[test]
+    fn classifies_host_only_adapters_by_alias() {
+        assert_eq!(classify_virtual_alias("vEthernet (Default Switch)"), Some("Hyper-V"));
+        assert_eq!(classify_virtual_alias("vEthernet (WSL (Hyper-V firewall))"), Some("WSL"));
+        assert_eq!(classify_virtual_alias("vEthernet (DockerNAT)"), Some("Docker"));
+        assert_eq!(classify_virtual_alias("VirtualBox Host-Only Network"), Some("VirtualBox"));
+        assert_eq!(classify_virtual_alias("VMware Network Adapter VMnet8"), Some("VMware"));
+        assert_eq!(classify_virtual_alias("Ethernet"), None);
+        assert_eq!(classify_virtual_alias("Wi-Fi"), None);
     }
 }

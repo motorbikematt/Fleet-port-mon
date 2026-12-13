@@ -35,7 +35,14 @@ impl AlertEngine {
         true
     }
 
-    pub fn evaluate_deltas(&self, db: &HubDatabase, deltas: &[DeltaEvent]) -> Vec<AlertRecord> {
+    /// `is_guest(host_id, ip)` says whether `ip` is one of that host's own VMs, WSL instances
+    /// or containers; those clients are covered by the virtual-adapter baseline instead.
+    pub fn evaluate_deltas(
+        &self,
+        db: &HubDatabase,
+        deltas: &[DeltaEvent],
+        is_guest: &dyn Fn(&str, &str) -> bool,
+    ) -> Vec<AlertRecord> {
         let mut fired = Vec::new();
         for ev in deltas {
             match ev.event_type.as_str() {
@@ -73,6 +80,9 @@ impl AlertEngine {
                 }
                 "ClientConnected" if ev.severity == "warn" => {
                     let ip = ev.remote_ip.as_deref().unwrap_or("unknown");
+                    if is_guest(&ev.host_id, ip) {
+                        continue;
+                    }
                     let port = ev.port.unwrap_or(0);
                     let key = format!("{}:nonts:{ip}:{port}", ev.host_id);
                     if !self.allow_key(&key, ev.ts) {

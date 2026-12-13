@@ -95,7 +95,17 @@ impl HubDatabase {
                  detail TEXT NOT NULL,
                  acknowledged INTEGER NOT NULL DEFAULT 0
              );
-             CREATE INDEX IF NOT EXISTS idx_alerts_ack_ts ON alerts(acknowledged, ts DESC);",
+             CREATE INDEX IF NOT EXISTS idx_alerts_ack_ts ON alerts(acknowledged, ts DESC);
+             CREATE TABLE IF NOT EXISTS vnet_hosts (
+                 host_id TEXT PRIMARY KEY,
+                 learn_until_ts INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS vnet_items (
+                 host_id TEXT NOT NULL,
+                 item_key TEXT NOT NULL,
+                 first_seen_ts INTEGER NOT NULL,
+                 PRIMARY KEY (host_id, item_key)
+             );",
         )
         .map_err(|e| format!("failed initializing SQLite schema: {e}"))?;
 
@@ -176,7 +186,17 @@ impl HubDatabase {
                          title TEXT NOT NULL,
                          detail TEXT NOT NULL,
                          acknowledged INTEGER NOT NULL DEFAULT 0
-                     );",
+                     );
+             CREATE TABLE IF NOT EXISTS vnet_hosts (
+                 host_id TEXT PRIMARY KEY,
+                 learn_until_ts INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS vnet_items (
+                 host_id TEXT NOT NULL,
+                 item_key TEXT NOT NULL,
+                 first_seen_ts INTEGER NOT NULL,
+                 PRIMARY KEY (host_id, item_key)
+             );",
                 )
                 .map_err(|e| e.to_string())?;
         }
@@ -289,6 +309,47 @@ impl HubDatabase {
                 |_| Ok(()),
             )
             .is_ok()
+    }
+
+    /// Learning deadline and known item keys for a host's virtual-adapter baseline. The first
+    /// call for a host starts its learning window at `learn_until_if_new`.
+    pub fn vnet_load_host(
+        &self,
+        host_id: &str,
+        learn_until_if_new: i64,
+    ) -> (i64, std::collections::HashSet<String>) {
+        let guard = self.conn.lock().unwrap();
+        let _ = guard.execute(
+            "INSERT OR IGNORE INTO vnet_hosts (host_id, learn_until_ts) VALUES (?1, ?2)",
+            params![host_id, learn_until_if_new],
+        );
+        let learn_until = guard
+            .query_row(
+                "SELECT learn_until_ts FROM vnet_hosts WHERE host_id = ?1",
+                params![host_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(learn_until_if_new);
+        let mut known = std::collections::HashSet::new();
+        if let Ok(mut stmt) = guard.prepare("SELECT item_key FROM vnet_items WHERE host_id = ?1") {
+            if let Ok(rows) = stmt.query_map(params![host_id], |r| r.get::<_, String>(0)) {
+                known.extend(rows.flatten());
+            }
+        }
+        (learn_until, known)
+    }
+
+    pub fn vnet_add_items(&self, host_id: &str, keys: &[String], now_ms: i64) -> Result<(), String> {
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction().map_err(|e| e.to_string())?;
+        for k in keys {
+            tx.execute(
+                "INSERT OR IGNORE INTO vnet_items (host_id, item_key, first_seen_ts) VALUES (?1, ?2, ?3)",
+                params![host_id, k, now_ms],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn insert_deltas(&self, events: &[DeltaEvent]) -> Result<usize, String> {

@@ -575,7 +575,7 @@ mod tests {
                 token_meter: None,
                 lan_ips: Vec::new(),
                 peer_names: Default::default(),
-                log_info: None,
+                log_info: None, virtual_ifaces: None,
             },
             summary: SnapshotSummary::default(),
             services,

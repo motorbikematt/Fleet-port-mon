@@ -40,8 +40,55 @@
   // ---- Machine addresses: Tailscale and LAN IPs per machine, and a name for any known IP ----
   const stripMapped = (ip) => String(ip || '').replace(/^::ffff:/i, '');
 
-  // Tailnet and LAN IPv4s for a machine name, from the hub's host list, the current snapshot,
-  // and the Tailscale peer map. LAN IPs are known only for machines running PortWatch.
+  // Host-only virtual adapters (Hyper-V switch, WSL, Docker...) per machine name, from the
+  // hub's host list and the current snapshot. Each: { name, kind, addrs: [{ ip, prefixLen }] }.
+  function virtualIfacesByHost() {
+    const out = new Map();
+    const add = (host, list) => {
+      const key = hostKey(host);
+      if (!key || !Array.isArray(list) || !list.length) return;
+      const cur = out.get(key) || new Map();
+      list.forEach((v) => cur.set(v.name, v));
+      out.set(key, cur);
+    };
+    (state.hosts || []).forEach((h) => add(h.hostname, h.virtualIfaces));
+    const m = (state.snapshot && state.snapshot.meta) || {};
+    add(m.hostname, m.virtualIfaces);
+    return out;
+  }
+
+  const ipv4ToInt = (ip) => {
+    const p = String(ip).split('.').map(Number);
+    if (p.length !== 4 || p.some((n) => !(n >= 0 && n <= 255))) return null;
+    return ((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]) >>> 0;
+  };
+
+  // { host, kind, adapter, own } when ip belongs to a machine's virtual adapter (own = the
+  // adapter's own address) or to a guest on its subnet; null otherwise.
+  function virtualOwner(ipRaw) {
+    const ip = stripMapped(ipRaw);
+    const n = ipv4ToInt(ip);
+    if (n === null) return null;
+    for (const [host, ifaces] of virtualIfacesByHost()) {
+      for (const v of ifaces.values()) {
+        for (const a of v.addrs || []) {
+          const base = ipv4ToInt(a.ip);
+          if (base === null) continue;
+          if (a.ip === ip) return { host, kind: v.kind, adapter: v.name, own: true };
+          const len = Number(a.prefixLen) || 0;
+          const mask = len === 0 ? 0 : (0xffffffff << (32 - len)) >>> 0;
+          if (len >= 8 && ((n & mask) >>> 0) === ((base & mask) >>> 0)) {
+            return { host, kind: v.kind, adapter: v.name, own: false };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  // Tailnet, LAN and virtual-adapter IPv4s for a machine name, from the hub's host list, the
+  // current snapshot, and the Tailscale peer map. LAN and virtual IPs are known only for
+  // machines running PortWatch.
   function hostAddrs(name) {
     const key = hostKey(name);
     const ts = new Set();
@@ -56,10 +103,11 @@
       if (m.tailscaleIp) ts.add(m.tailscaleIp);
       (m.lanIps || []).forEach((ip) => lan.add(ip));
     }
+    const virt = [...((virtualIfacesByHost().get(key) || new Map()).values())];
     for (const [ip, n] of Object.entries(m.peerNames || {})) {
       if (hostKey(n) === key && !ip.includes(':')) ts.add(ip);
     }
-    return { ts: [...ts], lan: [...lan], known: (state.hosts || []).some((h) => hostKey(h.hostname) === key) || hostKey(m.hostname) === key };
+    return { ts: [...ts], lan: [...lan], virt, known: (state.hosts || []).some((h) => hostKey(h.hostname) === key) || hostKey(m.hostname) === key };
   }
 
   function hostTooltip(name) {
@@ -67,7 +115,10 @@
     if (!key) return '';
     const a = hostAddrs(name);
     const lan = a.lan.length ? a.lan.join(', ') : a.known ? 'none reported' : 'not reported (PortWatch is not running there)';
-    return `${key}\nTailnet: ${a.ts.length ? a.ts.join(', ') : 'unknown'}\nLAN: ${lan}`;
+    const virt = a.virt
+      .map((v) => `${(v.addrs || []).map((x) => x.ip).join(', ')} (${v.kind}: ${v.name})`)
+      .join('; ');
+    return `${key}\nTailnet: ${a.ts.length ? a.ts.join(', ') : 'unknown'}\nLAN: ${lan}${virt ? `\nVirtual (this machine only): ${virt}` : ''}`;
   }
 
   // Machine name for an IP (Tailscale or LAN), or '' when unknown.
@@ -82,13 +133,24 @@
       if (h.tailscaleIp === ip || (h.lanIps || []).includes(ip)) return hostKey(h.hostname);
     }
     if (m.tailscaleIp === ip || (m.lanIps || []).includes(ip)) return hostKey(m.hostname);
+    const v = virtualOwner(ip);
+    if (v) return v.host;
     return '';
+  }
+
+  // " (WSL guest)" style note for an address on a machine's virtual adapter, else ''.
+  function virtualNote(ip) {
+    const v = virtualOwner(ip);
+    if (!v) return '';
+    return v.own ? `${v.kind} adapter` : `${v.kind} guest`;
   }
 
   // "[NAME] 100.x.y.z" (chip + code) for an IP; plain code when the name is unknown.
   function ipHtml(ip) {
     const n = nameForIp(ip);
-    return `${n ? `${hostChip(n)} ` : ''}<code>${esc(ip)}</code>`;
+    const note = virtualNote(ip);
+    const title = note ? ` title="${esc(virtualOwner(ip).adapter)}"` : '';
+    return `${n ? `${hostChip(n)} ` : ''}<code${title}>${esc(ip)}</code>${note ? ` <span class="ip-name">(${esc(note)})</span>` : ''}`;
   }
 
   // Escapes text and adds " (NAME)" after every IPv4 (with optional :port) whose machine is
@@ -98,7 +160,8 @@
     return s.replace(/\b(\d{1,3}(?:\.\d{1,3}){3})(:\d+)?/g, (match, ip, port, offset) => {
       const n = nameForIp(ip);
       if (!n || /^\s*\(/.test(s.slice(offset + match.length))) return match;
-      return `${match} <span class="ip-name">(${esc(n)})</span>`;
+      const note = virtualNote(ip);
+      return `${match} <span class="ip-name">(${esc(note ? `${n} ${note}` : n)})</span>`;
     });
   }
 

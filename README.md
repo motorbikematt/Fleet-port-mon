@@ -16,6 +16,11 @@ open.
 - SSH sessions and the process tree started inside each one; AI/LLM servers and CLI agents.
 - On the hub: event history in SQLite, alerts for new wildcard binds, non-Tailscale clients,
   crashed watched processes and Tailscale IP changes.
+- Host-only virtual adapters (Hyper-V switch, WSL, Docker, VirtualBox, VMware) are listed apart
+  from LAN addresses. The hub learns each host's adapters, the ports bound to them and the
+  services guests reach for 24 hours, then alerts once per new adapter, port or guest service.
+  Items are keyed by adapter name and port, not IP, because these subnets change on reboot.
+  A known adapter stopping or returning is recorded in History only.
 
 ## Controls
 All actions use a two-step confirmation (checkbox plus a typed one-time code), are written to
