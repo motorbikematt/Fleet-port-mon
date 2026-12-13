@@ -18,14 +18,13 @@ use portwatch_core::{AlertRecord, DeltaEvent, Snapshot, VirtualIface};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::net::Ipv4Addr;
 use std::sync::Mutex;
 
 /// How long a host's virtual adapters are learned silently before changes raise alerts.
 pub const LEARN_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// What one snapshot shows on one virtual adapter.
-#[derive(Debug, Clone, Default, Hash)]
+#[derive(Debug, Clone, Default)]
 struct AdapterObs {
     name: String,
     kind: String,
@@ -34,6 +33,8 @@ struct AdapterObs {
     listeners: BTreeMap<String, String>,
     /// key -> (label, one guest address seen), keyed by the service the guest reached.
     guests: BTreeMap<String, (String, String)>,
+    /// Every remote address seen connected to this adapter's own IP.
+    guest_ips: HashSet<String>,
 }
 
 fn adapter_key(name: &str) -> String {
@@ -80,6 +81,7 @@ fn observe(ifaces: &[VirtualIface], snap: &Snapshot) -> Vec<AdapterObs> {
             }
             for c in &s.connections {
                 if ips.contains(c.local_ip.as_str()) && !ips.contains(c.remote_ip.as_str()) {
+                    obs.guest_ips.insert(c.remote_ip.clone());
                     obs.guests.entry(key.clone()).or_insert_with(|| {
                         (
                             format!("{} {} ({})", s.proto, s.port, s.process_name),
@@ -110,17 +112,6 @@ fn fingerprint(obs: &[AdapterObs]) -> u64 {
     h.finish()
 }
 
-fn parse_cidr(cidr: &str) -> Option<(u32, u32)> {
-    let (ip, len) = cidr.split_once('/')?;
-    let ip: Ipv4Addr = ip.parse().ok()?;
-    let len: u32 = len.parse().ok()?;
-    if len > 32 {
-        return None;
-    }
-    let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
-    Some((u32::from(ip) & mask, mask))
-}
-
 #[derive(Default)]
 struct HostState {
     learn_until: i64,
@@ -129,8 +120,8 @@ struct HostState {
     /// observation after a hub start, so a restart records no vanish/return events.
     present: HashMap<String, bool>,
     last_fingerprint: Option<u64>,
-    /// (network, mask) of every virtual subnet in the last observation.
-    subnets: Vec<(u32, u32)>,
+    /// Remote addresses the last snapshot showed connected to a virtual adapter's own IP.
+    guest_ips: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -173,17 +164,13 @@ impl VnetWatch {
         Self::default()
     }
 
-    /// True when `ip` sits in one of `host_id`'s virtual subnets, i.e. it is that host's own
-    /// VM, WSL instance or container rather than a machine on the network.
+    /// True when the host's last snapshot showed `ip` connected to one of its virtual
+    /// adapters' own addresses, i.e. it is that host's VM, WSL instance or container.
+    /// Being inside a virtual subnet is not enough: a LAN machine whose address overlaps a
+    /// virtual subnet must still raise its non-Tailscale alert.
     pub fn is_guest_ip(&self, host_id: &str, ip: &str) -> bool {
-        let Ok(addr) = ip.parse::<Ipv4Addr>() else {
-            return false;
-        };
-        let a = u32::from(addr);
         let guard = self.hosts.lock().unwrap();
-        guard
-            .get(host_id)
-            .is_some_and(|h| h.subnets.iter().any(|&(net, mask)| a & mask == net))
+        guard.get(host_id).is_some_and(|h| h.guest_ips.contains(ip))
     }
 
     /// Compares `snap`'s virtual adapters with the host's baseline. Does nothing for agents
@@ -216,14 +203,13 @@ impl VnetWatch {
                 })
             }
         };
+        // Refreshed on every snapshot: a new guest address reaching a known service does not
+        // change the fingerprint.
+        state.guest_ips = obs.iter().flat_map(|a| a.guest_ips.iter().cloned()).collect();
         if state.last_fingerprint == Some(fp) {
             return out;
         }
         state.last_fingerprint = Some(fp);
-        state.subnets = obs
-            .iter()
-            .flat_map(|a| a.cidrs.iter().filter_map(|c| parse_cidr(c)))
-            .collect();
 
         let learning = now_ms < state.learn_until;
         let mut new_keys: Vec<String> = Vec::new();
@@ -437,8 +423,6 @@ mod tests {
             LEARN_MS + 5,
         );
         assert!(r.alerts.is_empty());
-        assert!(w.is_guest_ip("H", "10.202.40.7"));
-        assert!(!w.is_guest_ip("H", "10.201.16.9"));
     }
 
     #[test]
@@ -503,5 +487,9 @@ mod tests {
         assert!(r.alerts[0].detail.contains("10.200.3.4"));
         // A different guest address reaching the same service is not new.
         assert!(w.evaluate(&db, &alerts, "H", &with_guest("10.200.9.9"), t + 1).alerts.is_empty());
+        // Only addresses seen on the adapter count as guests, not the whole subnet.
+        assert!(w.is_guest_ip("H", "10.200.9.9"));
+        assert!(!w.is_guest_ip("H", "10.200.3.4"), "no longer connected");
+        assert!(!w.is_guest_ip("H", "10.200.7.7"), "in the subnet but never seen on the adapter");
     }
 }
