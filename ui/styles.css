@@ -618,11 +618,37 @@ table.data-table th { color: var(--text-dim); font-weight: 600; text-transform: 
   background: var(--bg-elev);
   border-left: 1px solid var(--border-strong);
   box-shadow: -12px 0 40px rgba(0, 0, 0, 0.55);
-  z-index: 60;
+  /* Above the sticky identity bar (900), so the header and its Close button are never covered. */
+  z-index: 950;
   display: flex;
   flex-direction: column;
 }
 .drawer.hidden { display: none; }
+.drawer-scrim { position: fixed; inset: 0; background: rgba(4, 7, 13, 0.45); z-index: 940; cursor: pointer; }
+.drawer-scrim.hidden { display: none; }
+.drawer-close-btn {
+  flex-shrink: 0;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  padding: 7px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.drawer-close-btn:hover { background: var(--bg-card-hover); }
+.drawer-header { position: sticky; top: 0; background: var(--bg-elev); z-index: 1; }
+.log-paths { display: flex; flex-direction: column; gap: 8px; }
+.log-path { display: flex; align-items: center; justify-content: space-between; gap: 10px; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.log-path code { word-break: break-all; }
+.log-path code.wrap { white-space: pre-wrap; font-size: 11px; }
+.logs-intro { margin: 0; font-size: 13px; line-height: 1.5; }
+.logs-steps { margin: 6px 0; padding-left: 20px; font-size: 13px; line-height: 1.7; }
+kbd { border: 1px solid var(--border-strong); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; font-size: 11px; font-family: ui-monospace, Consolas, monospace; }
+.ip-name { color: var(--text-dim); }
+td.nowrap, .nowrap { white-space: nowrap; }
+time[title] { cursor: help; text-decoration: underline dotted rgba(148, 163, 184, 0.5); }
 .tab-btn.hidden { display: none; }
 .meter-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .meter-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 16px; }
@@ -649,7 +675,7 @@ table.data-table td.num, table.data-table th.num { text-align: right; }
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 100;
+  z-index: 960;
   padding: 16px;
 }
 .modal-backdrop.hidden { display: none; }
@@ -692,7 +718,7 @@ table.data-table td.num, table.data-table th.num { text-align: right; }
   padding: 11px 16px;
   border-radius: 10px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-  z-index: 120;
+  z-index: 970;
   font-size: 13px;
   font-weight: 600;
   max-width: 420px;

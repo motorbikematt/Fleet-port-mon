@@ -34,7 +34,72 @@
   function hostChip(name, big) {
     const t = themeFor(name);
     const label = hostKey(name) || 'UNKNOWN';
-    return `<span class="host-chip${big ? ' lg' : ''}" style="--chip-fg:${t.prompt};--chip-bg:${t.bg}">[${esc(label)}]</span>`;
+    return `<span class="host-chip${big ? ' lg' : ''}" style="--chip-fg:${t.prompt};--chip-bg:${t.bg}" title="${esc(hostTooltip(name))}">[${esc(label)}]</span>`;
+  }
+
+  // ---- Machine addresses: Tailscale and LAN IPs per machine, and a name for any known IP ----
+  const stripMapped = (ip) => String(ip || '').replace(/^::ffff:/i, '');
+
+  // Tailnet and LAN IPv4s for a machine name, from the hub's host list, the current snapshot,
+  // and the Tailscale peer map. LAN IPs are known only for machines running PortWatch.
+  function hostAddrs(name) {
+    const key = hostKey(name);
+    const ts = new Set();
+    const lan = new Set();
+    for (const h of state.hosts || []) {
+      if (hostKey(h.hostname) !== key && hostKey(h.hostId) !== key) continue;
+      if (h.tailscaleIp) ts.add(h.tailscaleIp);
+      (h.lanIps || []).forEach((ip) => lan.add(ip));
+    }
+    const m = (state.snapshot && state.snapshot.meta) || {};
+    if (hostKey(m.hostname) === key) {
+      if (m.tailscaleIp) ts.add(m.tailscaleIp);
+      (m.lanIps || []).forEach((ip) => lan.add(ip));
+    }
+    for (const [ip, n] of Object.entries(m.peerNames || {})) {
+      if (hostKey(n) === key && !ip.includes(':')) ts.add(ip);
+    }
+    return { ts: [...ts], lan: [...lan], known: (state.hosts || []).some((h) => hostKey(h.hostname) === key) || hostKey(m.hostname) === key };
+  }
+
+  function hostTooltip(name) {
+    const key = hostKey(name);
+    if (!key) return '';
+    const a = hostAddrs(name);
+    const lan = a.lan.length ? a.lan.join(', ') : a.known ? 'none reported' : 'not reported (PortWatch is not running there)';
+    return `${key}\nTailnet: ${a.ts.length ? a.ts.join(', ') : 'unknown'}\nLAN: ${lan}`;
+  }
+
+  // Machine name for an IP (Tailscale or LAN), or '' when unknown.
+  function nameForIp(ipRaw) {
+    const ip = stripMapped(ipRaw);
+    if (!ip) return '';
+    const m = (state.snapshot && state.snapshot.meta) || {};
+    if (ip === '127.0.0.1' || ip === '::1') return hostKey(m.hostname);
+    const pn = m.peerNames || {};
+    if (pn[ip]) return hostKey(pn[ip]);
+    for (const h of state.hosts || []) {
+      if (h.tailscaleIp === ip || (h.lanIps || []).includes(ip)) return hostKey(h.hostname);
+    }
+    if (m.tailscaleIp === ip || (m.lanIps || []).includes(ip)) return hostKey(m.hostname);
+    return '';
+  }
+
+  // "[NAME] 100.x.y.z" (chip + code) for an IP; plain code when the name is unknown.
+  function ipHtml(ip) {
+    const n = nameForIp(ip);
+    return `${n ? `${hostChip(n)} ` : ''}<code>${esc(ip)}</code>`;
+  }
+
+  // Escapes text and adds " (NAME)" after every IPv4 (with optional :port) whose machine is
+  // known, unless the text already names it in parentheses right after.
+  function annotateIps(text) {
+    const s = esc(text);
+    return s.replace(/\b(\d{1,3}(?:\.\d{1,3}){3})(:\d+)?/g, (match, ip, port, offset) => {
+      const n = nameForIp(ip);
+      if (!n || /^\s*\(/.test(s.slice(offset + match.length))) return match;
+      return `${match} <span class="ip-name">(${esc(n)})</span>`;
+    });
   }
 
   // Resolves the three machines in play for the current snapshot.
@@ -49,11 +114,13 @@
     return { source, viewer, viewerIp: v.ip || '', viaHub, remote: viewer !== source };
   }
 
-  // Which machine a client entry is: the data source itself for localhost, else its Tailscale name.
+  // Which machine a client entry is: the data source itself for localhost, else its Tailscale
+  // name, else a monitored machine whose LAN IP it is.
   function clientMachine(c, id) {
     if (c.isLocal) return id.source;
     const peer = c.tailscalePeer;
-    return peer && peer.hostName ? peer.hostName : '';
+    if (peer && peer.hostName) return peer.hostName;
+    return nameForIp(c.ip);
   }
 
   // 'you (this browser)' / 'hub relay' / '' for a client entry.
@@ -83,7 +150,7 @@
     const barText = id.remote ? t.tabRemoteText : t.tabText;
     const viewerLabel = id.viewer || id.viewerIp || 'unknown';
 
-    const key = [id.source, id.viewer, id.viewerIp, id.viaHub].join('|');
+    const key = [id.source, id.viewer, id.viewerIp, id.viaHub, hostTooltip(id.source), hostTooltip(id.viewer)].join('|');
     if (key === lastThemeKey) return;
     lastThemeKey = key;
 
@@ -181,10 +248,45 @@
     return `${d}d ${h % 24}h`;
   }
 
+  // Clock time in the viewer's local zone and locale format, e.g. "9:39:16 AM".
   function formatTime(ts) {
     if (!ts) return '—';
+    return new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  }
+
+  const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+
+  // Local, readable date-time: "Today 9:39:16 AM", "Yesterday 8:41 PM", "Thu, Dec 10, 3:05 PM".
+  function formatWhen(ts) {
+    if (!ts) return '—';
     const d = new Date(ts);
-    return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const now = new Date();
+    if (sameDay(d, now)) return `Today ${formatTime(ts)}`;
+    const y = new Date(now);
+    y.setDate(now.getDate() - 1);
+    if (sameDay(d, y)) return `Yesterday ${d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+    const opts = { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' };
+    if (d.getFullYear() !== now.getFullYear()) opts.year = 'numeric';
+    return d.toLocaleString([], opts);
+  }
+
+  // "just now", "5 min ago", "3 h ago", "2 days ago".
+  function formatAgo(ts) {
+    const s = Math.round((Date.now() - ts) / 1000);
+    if (s < 0) return 'in the future';
+    if (s < 45) return 'just now';
+    if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min ago`;
+    if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+    const d = Math.round(s / 86400);
+    return `${d} day${d === 1 ? '' : 's'} ago`;
+  }
+
+  // <time> element: readable local time, with the full date, time zone and age on hover.
+  function whenHtml(ts) {
+    if (!ts) return '—';
+    const d = new Date(ts);
+    const full = d.toLocaleString([], { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short' });
+    return `<time datetime="${d.toISOString()}" title="${esc(`${full} (${formatAgo(ts)})`)}">${esc(formatWhen(ts))}</time>`;
   }
 
   function scopeBadges(scopes) {
@@ -419,10 +521,11 @@
     applyHostTheme(snap);
     $('#hostBadge').outerHTML = `<span id="hostBadge">${hostChip(meta.hostname || 'UNKNOWN')}</span>`;
     $('#tailscaleBadge').textContent = meta.tailscaleIp ? `Tailscale ${meta.tailscaleIp}` : 'Localhost Mode';
+    $('#tailscaleBadge').title = hostTooltip(meta.hostname);
     $('#collectorBadge').textContent = `${meta.collectorSource === 'win32+etw' ? 'Win32 + ETW' : 'Win32'} · ${(meta.selfMemMb || 0).toFixed(1)} MB · 0 VRAM`;
 
     $('#metaSubtitle').textContent =
-      `Host RAM ${meta.usedMemGb || 0}/${meta.totalMemGb || 0} GB · ${meta.cpuCount || '?'} vCPU · Uptime ${formatUptime(meta.uptimeSec)} · Scan ${meta.collectDurationMs || 0}ms · ${formatTime(meta.ts)}`;
+      `Host RAM ${meta.usedMemGb || 0}/${meta.totalMemGb || 0} GB · ${meta.cpuCount || '?'} vCPU · Uptime ${formatUptime(meta.uptimeSec)} · Scan ${meta.collectDurationMs || 0}ms · Updated ${formatTime(meta.ts)}`;
 
     $('#kpiListening').textContent = sum.listeningApps ?? 0;
     $('#kpiSystemNote').textContent = `+${sum.listeningSystem ?? 0} system`;
@@ -710,7 +813,7 @@
                 <span class="svc-hint">from ${esc(s.remoteDisplay || s.remoteIp || 'remote client')}</span>
               </div>
               <div class="action-btn-group">
-                ${s.remoteIp ? `<span class="pill pill-tailscale">${esc(s.remoteIp)}</span>` : ''}
+                ${s.remoteIp ? `<span class="pill pill-tailscale">${nameForIp(s.remoteIp) ? `${esc(nameForIp(s.remoteIp))} · ` : ''}${esc(s.remoteIp)}</span>` : ''}
                 ${s.uptimeSec != null ? `<span class="pill pill-neutral">Up ${formatUptime(s.uptimeSec)}</span>` : ''}
               </div>
             </div>
@@ -729,7 +832,7 @@
             ${logins
               .slice(0, 12)
               .map(
-                (l) => `<tr><td>${esc(l.time || formatTime(l.tsMs))}</td><td><strong>${esc(l.user)}</strong></td><td><code>${esc(l.ip)}</code></td><td>${esc(l.method)}</td></tr>`
+                (l) => `<tr><td>${l.tsMs ? whenHtml(l.tsMs) : esc(l.time || '—')}</td><td><strong>${esc(l.user)}</strong></td><td>${ipHtml(l.ip)}</td><td>${esc(l.method)}</td></tr>`
               )
               .join('')}
           </tbody>
@@ -750,10 +853,10 @@
             <div>
               <div>
                 <span class="pill ${a.severity === 'critical' ? 'pill-danger' : 'pill-amber'}">${esc(a.severity.toUpperCase())}</span>
-                <strong>${esc(a.title)}</strong>
-                <span class="svc-hint">· ${formatTime(a.ts)}</span>
+                <strong>${annotateIps(a.title)}</strong>
+                <span class="svc-hint">· ${whenHtml(a.ts)} · ${esc(formatAgo(a.ts))}</span>
               </div>
-              <div class="svc-hint">${esc(a.detail)}</div>
+              <div class="svc-hint">${annotateIps(a.detail)}</div>
             </div>
             <div class="action-btn-group">
               ${
@@ -781,11 +884,11 @@
               .map(
                 (e) => `
                 <tr>
-                  <td>${formatTime(e.ts)}</td>
+                  <td class="nowrap">${whenHtml(e.ts)}</td>
                   <td><strong>${esc(e.hostId)}</strong></td>
                   <td><span class="pill ${e.severity === 'critical' ? 'pill-danger' : e.severity === 'warn' ? 'pill-amber' : 'pill-neutral'}">${esc(e.eventType)}</span></td>
                   <td>${e.port ? `<code>:${e.port}</code> ` : ''}${e.pid ? `<span class="svc-hint">PID ${e.pid}</span>` : ''}</td>
-                  <td>${esc(e.summary)}</td>
+                  <td>${annotateIps(e.summary)}</td>
                 </tr>`
               )
               .join('')}
@@ -812,13 +915,13 @@
             .map(
               (e) => `
               <tr>
-                <td>${formatTime(e.ts)}</td>
+                <td class="nowrap">${whenHtml(e.ts)}</td>
                 <td><strong>${esc(e.hostId || 'local')}</strong></td>
                 <td><span class="pill ${e.ok === false || e.eventType === 'access-denied' ? 'pill-danger' : e.eventType === 'action-executed' ? 'pill-ok' : 'pill-neutral'}">${esc(e.eventType)}</span></td>
-                <td><code>${esc(e.clientIp || '—')}</code></td>
+                <td>${e.clientIp ? ipHtml(e.clientIp) : '—'}</td>
                 <td>${esc(e.action || '—')}</td>
                 <td>${e.processName ? `${esc(e.processName)}${e.pid ? ` (PID ${e.pid})` : ''}` : '—'}</td>
-                <td>${esc(e.detail || '—')}</td>
+                <td>${e.detail ? annotateIps(e.detail) : '—'}</td>
               </tr>`
             )
             .join('')}
@@ -830,11 +933,90 @@
     state.drawerTarget = { type, id };
     renderDrawer();
     $('#detailDrawer').classList.remove('hidden');
+    $('#drawerScrim').classList.remove('hidden');
   }
 
   function closeDrawer() {
     state.drawerTarget = null;
     $('#detailDrawer').classList.add('hidden');
+    $('#drawerScrim').classList.add('hidden');
+  }
+
+  // Copies text; falls back to a hidden textarea because navigator.clipboard needs HTTPS or
+  // localhost, and the dashboard is usually opened over plain HTTP on the tailnet.
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (!ok) throw new Error('copy refused');
+      }
+      showToast('Copied to clipboard', 'ok');
+    } catch {
+      showToast('Copy failed: select the text and press Ctrl+C', 'err');
+    }
+  }
+
+  const copyBtn = (text, label = 'Copy') =>
+    `<button class="btn btn-sm btn-secondary" type="button" data-copy="${esc(text)}">${esc(label)}</button>`;
+
+  const EVENT_IDS = [
+    ['1001', 'Service started or stopped, token meter state'],
+    ['2001', 'Listening port opened or closed'],
+    ['3001', 'Stop / kill confirmation requested'],
+    ['3002', 'Process stopped or killed'],
+    ['3003', 'Action blocked'],
+    ['3004', 'Connection closed'],
+    ['3005', 'Request rejected by a guard'],
+    ['4001', 'Alert raised'],
+  ];
+
+  function renderLogsDrawer(snap) {
+    const host = hostKey(snap.meta.hostname) || 'this machine';
+    const info = snap.meta.logInfo;
+    const remote = identityOf(snap).remote;
+    const ps = "Get-WinEvent -FilterHashtable @{ LogName='Application'; ProviderName='PortWatch' } -MaxEvents 50 | Format-Table TimeCreated, Id, Message -Wrap";
+    $('#drawerEyebrow').textContent = 'WHERE PORTWATCH KEEPS ITS RECORDS';
+    $('#drawerTitle').textContent = `Logs on [${host}]`;
+    const files = info
+      ? [{ label: 'PortWatch folder', path: info.dataDir }].concat(info.files || [])
+          .map((f) => `<div class="log-path"><div><div class="svc-hint">${esc(f.label)}</div><code>${esc(f.path)}</code></div>${copyBtn(f.path, 'Copy path')}</div>`)
+          .join('')
+      : '<div class="svc-hint">This host runs an older PortWatch that does not report its paths. The default folder is <code>C:\\ProgramData\\PortWatch</code>.</div>';
+    $('#drawerBody').innerHTML = `
+      <p class="logs-intro">PortWatch does not write text log files. Its events go to the <strong>Windows Event Log</strong>, and its history, alerts and settings live in the files below.${remote ? ` These are on <strong>${esc(host)}</strong>, not the machine you're browsing from.` : ''}</p>
+      <div>
+        <h4>Open the folder</h4>
+        <ol class="logs-steps">
+          <li>Click <strong>Copy path</strong> next to the folder below.</li>
+          <li>Press <kbd>Win</kbd>+<kbd>R</kbd> on ${esc(host)}, paste with <kbd>Ctrl</kbd>+<kbd>V</kbd>, and press <kbd>Enter</kbd>. File Explorer opens the folder.</li>
+        </ol>
+        <p class="svc-hint">A web page can't open folders on your computer by itself, so copying the path is the quickest route.</p>
+      </div>
+      <div class="log-paths">${files}</div>
+      <div>
+        <h4>See the event log</h4>
+        <ol class="logs-steps">
+          <li>Press <kbd>Win</kbd>+<kbd>R</kbd>, type <code>eventvwr.msc</code>, press <kbd>Enter</kbd>. ${copyBtn('eventvwr.msc')}</li>
+          <li>Open <strong>Windows Logs → Application</strong>.</li>
+          <li>Click <strong>Filter Current Log…</strong> on the right, choose <strong>${esc((info && info.eventSource) || 'PortWatch')}</strong> under Event sources, and click OK.</li>
+        </ol>
+        <p class="svc-hint">Or run this in PowerShell on ${esc(host)} to list the latest 50 entries:</p>
+        <div class="log-path"><code class="wrap">${esc(ps)}</code>${copyBtn(ps)}</div>
+      </div>
+      <div>
+        <h4>Event IDs</h4>
+        <table class="data-table"><tbody>${EVENT_IDS.map(([id, what]) => `<tr><td><code>${id}</code></td><td>${esc(what)}</td></tr>`).join('')}</tbody></table>
+      </div>`;
   }
 
   // Live TCP connections with a per-connection Close button (drops one connection, the
@@ -852,7 +1034,7 @@
         const age = k.sinceMs ? formatUptime(Math.max(0, Math.round((Date.now() - k.sinceMs) / 1000))) : '—';
         return `<tr>
           <td><strong>${esc(clientText(k.client, id))}</strong></td>
-          <td><code>${esc(k.remoteIp)}:${k.remotePort}</code></td>
+          <td><code>${esc(k.remoteIp)}:${k.remotePort}</code>${nameForIp(k.remoteIp) ? `<br><span class="svc-hint">${esc(nameForIp(k.remoteIp))}</span>` : ''}</td>
           <td><code>:${k.localPort}</code></td>
           <td>${age}</td>
           <td><button class="btn btn-sm btn-warn-outline" type="button" data-close-conn="1"
@@ -879,6 +1061,16 @@
     if (!state.drawerTarget || !state.snapshot) return;
     const { type, id } = state.drawerTarget;
     const snap = state.snapshot;
+
+    if (type === 'logs') {
+      // Static content: re-rendering on every poll would reset scroll and selection.
+      if ($('#drawerBody').dataset.logsFor !== snap.meta.hostId) {
+        renderLogsDrawer(snap);
+        $('#drawerBody').dataset.logsFor = snap.meta.hostId;
+      }
+      return;
+    }
+    delete $('#drawerBody').dataset.logsFor;
 
     if (type === 'service') {
       const s = (snap.services || []).find((x) => x.id === id);
@@ -910,7 +1102,7 @@
                     .map(
                       (c) => `<tr>
                         <td><strong>${esc(clientText(c, identityOf(snap)))}</strong>${c.sshUser ? `<br><span class="svc-hint">SSH: ${esc(c.sshUser)}</span>` : ''}</td>
-                        <td><code>${esc(c.ip)}</code></td>
+                        <td>${ipHtml(c.ip)}</td>
                         <td>${c.activeCount}</td>
                         <td>${Object.entries(c.states || {}).map(([k, v]) => `${k}:${v}`).join(' ')}</td>
                       </tr>`
@@ -937,7 +1129,7 @@
       $('#drawerTitle').textContent = clientText(c, identityOf(snap));
       $('#drawerBody').innerHTML = `
         <dl class="kv-grid">
-          <dt>IP Address</dt><dd><code>${esc(c.ip)}</code></dd>
+          <dt>IP Address</dt><dd>${ipHtml(c.ip)}</dd>
           ${peer ? `<dt>Tailscale DNS</dt><dd><code>${esc(peer.dnsName || '—')}</code></dd>` : ''}
           ${peer ? `<dt>OS / Owner</dt><dd>${esc(peer.os || '—')} · ${esc(peer.userLogin || '—')}</dd>` : ''}
           ${c.sshUser ? `<dt>SSH User</dt><dd><strong>${esc(c.sshUser)}</strong></dd>` : ''}
@@ -1327,7 +1519,7 @@
       });
       $('#meterCards').innerHTML = cards.map(([l, v, sub]) =>
         `<div class="meter-card"><div class="meter-label">${esc(l)}</div><div class="meter-value">${esc(v)}</div><div class="meter-sub">${esc(sub)}</div></div>`).join('');
-      const runRows = runs.map((r) => `<tr><td>${esc(new Date(r.ts * 1000).toLocaleString())}</td><td>${esc(r.device)}</td><td>${esc(r.job || '')}</td><td>${esc(r.model)}</td>` +
+      const runRows = runs.map((r) => `<tr><td class="nowrap">${whenHtml(r.ts * 1000)}</td><td>${esc(r.device)}</td><td>${esc(r.job || '')}</td><td>${esc(r.model)}</td>` +
         `<td class="num">${fmtInt(r.promptTokens)} / ${fmtInt(r.completionTokens)}</td><td class="num">${r.predictedTps ? r.predictedTps.toFixed(1) : ''}</td><td>${esc(r.finishReason || '')}</td></tr>`).join('');
       $('#meterTables').innerHTML =
         meterRollupTable('Job', s.byJob, s.tiers) +
@@ -1395,6 +1587,13 @@
         });
         showToast(`Trusted port :${trustBtn.dataset.trustPort} in baseline`, 'ok');
         loadHistoryAndAlerts();
+        return;
+      }
+
+      const copyEl = e.target.closest('[data-copy]');
+      if (copyEl) {
+        e.stopPropagation();
+        copyText(copyEl.dataset.copy);
         return;
       }
 
@@ -1493,6 +1692,8 @@
     });
 
     $('#drawerCloseBtn').addEventListener('click', closeDrawer);
+    $('#drawerScrim').addEventListener('click', closeDrawer);
+    $('#logsBtn').addEventListener('click', () => openDrawer('logs', 'logs'));
     $('#modalCloseBtn').addEventListener('click', closeVerifyModal);
     $('#modalCancelBtn').addEventListener('click', closeVerifyModal);
     $('#modalCheckbox').addEventListener('change', updateModalConfirmButton);

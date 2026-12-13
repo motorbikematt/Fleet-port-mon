@@ -55,6 +55,7 @@
           <option value="0">Paused</option>
         </select>
         <button id="refreshBtn" class="btn btn-secondary" type="button">Refresh</button>
+        <button id="logsBtn" class="btn btn-secondary" type="button" title="Where PortWatch keeps its logs on this machine">Logs</button>
       </div>
     </header>
 
@@ -291,7 +292,7 @@
           <div class="panel-header">
             <div>
               <h2>Management Action Audit Log</h2>
-              <p class="panel-desc">Every verification challenge, confirmed termination, and blocked request is logged to Windows Event Log (<code>3001</code>–<code>3003</code>) and Hub SQLite.</p>
+              <p class="panel-desc">Every verification challenge, confirmed termination, and blocked request is logged to Windows Event Log (<code>3001</code>–<code>3005</code>) and Hub SQLite.</p>
             </div>
             <button id="refreshAuditBtn" class="btn btn-secondary" type="button">Reload Log</button>
           </div>
@@ -324,13 +325,14 @@
   </div>
 
   <!-- Slide-over Detail Drawer -->
+  <div id="drawerScrim" class="drawer-scrim hidden" aria-hidden="true"></div>
   <aside id="detailDrawer" class="drawer hidden" aria-label="Details inspector">
     <div class="drawer-header">
       <div>
         <div id="drawerEyebrow" class="drawer-eyebrow">SERVICE DETAILS</div>
         <h3 id="drawerTitle">—</h3>
       </div>
-      <button id="drawerCloseBtn" class="icon-btn" type="button" aria-label="Close">✕</button>
+      <button id="drawerCloseBtn" class="drawer-close-btn" type="button" aria-label="Close panel" title="Close (Esc)">✕ Close</button>
     </div>
     <div id="drawerBody" class="drawer-body"></div>
   </aside>

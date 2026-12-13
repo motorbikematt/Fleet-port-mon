@@ -226,6 +226,22 @@ fn static_resp(content_type: &'static str, body: &'static str) -> Response {
         .into_response()
 }
 
+/// Logs-panel info: the exe's folder (PortWatch's data folder), its config file when present,
+/// and `extra` (label, path) entries.
+fn log_info_for(config_name: &str, extra: Vec<(&str, String)>) -> portwatch_core::LogInfo {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
+    let mut files = Vec::new();
+    let cfg = dir.join(config_name);
+    if cfg.exists() {
+        files.push(portwatch_core::LogFile { label: "Configuration".into(), path: cfg.display().to_string() });
+    }
+    files.extend(extra.into_iter().map(|(l, p)| portwatch_core::LogFile { label: l.into(), path: p }));
+    portwatch_core::LogInfo { event_source: "PortWatch".into(), data_dir: dir.display().to_string(), files }
+}
+
 /// A guard refusal: the usual JSON error plus a `Rejection` marker, which `log_rejections`
 /// turns into a rate-limited Event Log 3005 line and a `RequestRejected` history event.
 fn reject(status: u16, reason: &'static str, detail: Option<String>, val: Value) -> Response {
@@ -590,6 +606,11 @@ async fn run_agent_server(
         enable_etw: cfg.enable_etw,
     });
 
+    let mut log_files = Vec::new();
+    if let Some(tm) = cfg.token_meter.as_ref().filter(|t| t.enabled) {
+        log_files.push(("Token meter ledger (SQLite)", tm.db_path.clone()));
+    }
+    collector.set_log_info(log_info_for("agent.toml", log_files));
     let (initial_snap, _) = collector.collect(false);
     let ts_ip = initial_snap.meta.tailscale_ip.clone();
     let allowed_hosts = Arc::new(RwLock::new(build_initial_allowed_hosts(
@@ -1244,6 +1265,10 @@ async fn run_hub_server(
         enable_etw: cfg.enable_etw,
     });
 
+    local_collector.set_log_info(log_info_for(
+        "hub.toml",
+        vec![("History, alerts and audit database (SQLite)", cfg.db_path.clone())],
+    ));
     let (initial_snap, initial_deltas) = local_collector.collect(true);
     let ts_ip = initial_snap.meta.tailscale_ip.clone();
     let allowed_hosts = Arc::new(RwLock::new(build_initial_allowed_hosts(

@@ -73,6 +73,7 @@ pub struct WinCollector {
     self_pid: u32,
     proc_scanner: ProcessScanner,
     ts_cache: TailscaleCache,
+    log_info: Option<portwatch_core::LogInfo>,
     delta_engine: DeltaEngine,
     etw: Option<EtwProcessWatcher>,
     history: VecDeque<HistoryPoint>,
@@ -198,6 +199,7 @@ impl WinCollector {
             proc_scanner,
             // Peer names/OS/owner change rarely; unknown peers trigger an early refresh.
             ts_cache: TailscaleCache::new(300_000),
+            log_info: None,
             delta_engine,
             etw,
             history: VecDeque::with_capacity(64),
@@ -238,6 +240,20 @@ impl WinCollector {
 
     /// Short machine name for a Tailscale IP (including this machine's own), from the cached
     /// `tailscale status` peer map. Returns e.g. "HostA"; `None` when the IP is unknown.
+    /// Every known Tailscale IP mapped to its short machine name.
+    fn peer_names(&self) -> std::collections::BTreeMap<String, String> {
+        self.ts_cache
+            .peers
+            .keys()
+            .filter_map(|ip| self.peer_name_for_ip(ip).map(|n| (ip.clone(), n)))
+            .collect()
+    }
+
+    /// Sets the Logs-panel paths reported in every snapshot.
+    pub fn set_log_info(&mut self, info: portwatch_core::LogInfo) {
+        self.log_info = Some(info);
+    }
+
     pub fn peer_name_for_ip(&self, ip: &str) -> Option<String> {
         let p = self.ts_cache.peers.get(&strip_v6_mapped(ip).to_ascii_lowercase())?;
         let name = if !p.host_name.is_empty() { &p.host_name } else { &p.dns_name };
@@ -869,6 +885,9 @@ impl WinCollector {
                 ts: now_ms,
                 collect_stats: Some(collect_stats),
                 token_meter: None,
+                lan_ips: tailscale::detect_lan_ipv4s(),
+                peer_names: self.peer_names(),
+                log_info: self.log_info.clone(),
             },
             summary,
             services,

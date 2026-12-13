@@ -58,6 +58,34 @@ pub struct SnapshotMeta {
     /// Token meter state, present only when `[token_meter]` is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_meter: Option<TokenMeterStatus>,
+    /// This machine's private LAN IPv4 addresses (RFC 1918), for display only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_ips: Vec<String>,
+    /// Tailscale IP -> short machine name for every peer this machine knows, so the UI can
+    /// name any tailnet IP it shows (audit rows, SSH logins, history text).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_names: BTreeMap<String, String>,
+    /// Where this machine keeps PortWatch's records, for the dashboard's Logs panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_info: Option<LogInfo>,
+}
+
+/// Where PortWatch's records live on one machine. PortWatch writes no text log files: events
+/// go to the Windows Event Log (Application log, `event_source`), history and alerts to SQLite.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogInfo {
+    pub event_source: String,
+    pub data_dir: String,
+    /// (label, absolute path) of files worth knowing about: config, databases.
+    pub files: Vec<LogFile>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogFile {
+    pub label: String,
+    pub path: String,
 }
 
 /// Small token-meter summary carried in the snapshot (no request content, numbers only).
@@ -570,4 +598,7 @@ pub struct HostStatusSummary {
     pub listening_apps: usize,
     pub active_connections: usize,
     pub active_agents: usize,
+    /// Private LAN IPv4 addresses the host last reported.
+    #[serde(default)]
+    pub lan_ips: Vec<String>,
 }

@@ -4,7 +4,16 @@
 const $ = (id) => document.getElementById(id);
 const fmtInt = (n) => Number(n || 0).toLocaleString("en-US");
 const fmtUsd = (n) => "$" + Number(n || 0).toFixed(n >= 10 ? 2 : 3);
-const fmtTime = (s) => new Date(s * 1000).toISOString().replace("T", " ").slice(0, 19) + "Z";
+// Local time, readable: "Today 9:39 AM", or "Thu, Dec 10, 3:05 PM" for older rows.
+const fmtTime = (s) => {
+  const d = new Date(s * 1000);
+  const now = new Date();
+  const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (d.toDateString() === now.toDateString()) return "Today " + time;
+  const opts = { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" };
+  if (d.getFullYear() !== now.getFullYear()) opts.year = "numeric";
+  return d.toLocaleString([], opts);
+};
 
 function el(tag, text) {
   const e = document.createElement(tag);

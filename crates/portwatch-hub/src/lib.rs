@@ -297,6 +297,7 @@ impl HubService {
             .values()
             .map(|r| {
                 let online = r.is_local || (now_ms - r.last_seen_ts <= self.heartbeat_timeout_ms);
+                let lan_ips = r.snapshot.as_ref().map(|s| s.meta.lan_ips.clone()).unwrap_or_default();
                 let (apps, conns, agents) = r
                     .snapshot
                     .as_ref()
@@ -322,6 +323,7 @@ impl HubService {
                     listening_apps: apps,
                     active_connections: conns,
                     active_agents: agents,
+                    lan_ips,
                 }
             })
             .collect();

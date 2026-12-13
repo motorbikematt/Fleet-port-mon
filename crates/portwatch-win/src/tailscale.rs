@@ -30,37 +30,54 @@ extern "system" {
     ) -> u32;
 }
 
-/// Fast (< 0.1 ms, zero subprocess) native Win32 scan of active IPv4 addresses on the host
-/// returning the active Tailscale IPv4 (`100.64.0.0/10`) if the interface is up.
-pub fn detect_tailscale_ipv4_fast() -> Option<String> {
+/// Fast (< 0.1 ms, zero subprocess) native Win32 list of the host's IPv4 addresses.
+fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
     let mut size: u32 = 0;
     unsafe {
         let _ = GetIpAddrTable(std::ptr::null_mut(), &mut size, 0);
     }
     if size < 4 {
-        return None;
+        return Vec::new();
     }
     let alloc = (size as usize) + 256;
     let mut buf = vec![0u8; alloc];
     size = alloc as u32;
     let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr(), &mut size, 0) };
     if rc != 0 || buf.len() < 4 {
-        return None;
+        return Vec::new();
     }
 
     let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     let row_sz = std::mem::size_of::<MIB_IPADDRROW>();
     let max_rows = (buf.len() - 4) / row_sz;
+    (0..count.min(max_rows))
+        .map(|i| {
+            let row: MIB_IPADDRROW =
+                unsafe { std::ptr::read_unaligned(buf.as_ptr().add(4 + i * row_sz) as *const _) };
+            Ipv4Addr::from(row.dwAddr.to_ne_bytes())
+        })
+        .collect()
+}
 
-    for i in 0..count.min(max_rows) {
-        let row: MIB_IPADDRROW =
-            unsafe { std::ptr::read_unaligned(buf.as_ptr().add(4 + i * row_sz) as *const _) };
-        let ip_str = Ipv4Addr::from(row.dwAddr.to_ne_bytes()).to_string();
-        if is_tailscale_ipv4(&ip_str) {
-            return Some(ip_str);
-        }
-    }
-    None
+/// The active Tailscale IPv4 (`100.64.0.0/10`), if the interface is up.
+pub fn detect_tailscale_ipv4_fast() -> Option<String> {
+    local_ipv4_addrs()
+        .into_iter()
+        .map(|ip| ip.to_string())
+        .find(|ip| is_tailscale_ipv4(ip))
+}
+
+/// Private LAN IPv4 addresses (10/8, 172.16/12, 192.168/16), sorted. Tailscale, loopback and
+/// link-local addresses are left out.
+pub fn detect_lan_ipv4s() -> Vec<String> {
+    let mut ips: Vec<String> = local_ipv4_addrs()
+        .into_iter()
+        .filter(|ip| ip.is_private())
+        .map(|ip| ip.to_string())
+        .collect();
+    ips.sort();
+    ips.dedup();
+    ips
 }
 
 /// Shortest gap between refreshes triggered by an unknown Tailscale peer appearing.
