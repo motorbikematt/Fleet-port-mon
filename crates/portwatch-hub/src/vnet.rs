@@ -18,6 +18,7 @@ use portwatch_core::{AlertRecord, DeltaEvent, Snapshot, VirtualIface};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::net::Ipv4Addr;
 use std::sync::Mutex;
 
 /// How long a host's virtual adapters are learned silently before changes raise alerts.
@@ -33,7 +34,7 @@ struct AdapterObs {
     listeners: BTreeMap<String, String>,
     /// key -> (label, one guest address seen), keyed by the service the guest reached.
     guests: BTreeMap<String, (String, String)>,
-    /// Every remote address seen connected to this adapter's own IP.
+    /// Remote addresses inside this adapter's subnet seen connected to its own IP.
     guest_ips: HashSet<String>,
 }
 
@@ -49,10 +50,30 @@ fn guest_key(adapter: &str, key: &str) -> String {
     format!("guest|{adapter}|{key}")
 }
 
+/// (network, mask) for an address and prefix length; `None` for anything but IPv4 /8../32.
+fn subnet_of(ip: &str, prefix_len: u8) -> Option<(u32, u32)> {
+    let ip: Ipv4Addr = ip.parse().ok()?;
+    if !(8..=32).contains(&prefix_len) {
+        return None;
+    }
+    let mask = u32::MAX << (32 - u32::from(prefix_len));
+    Some((u32::from(ip) & mask, mask))
+}
+
+fn in_subnets(ip: &str, subnets: &[(u32, u32)]) -> bool {
+    ip.parse::<Ipv4Addr>()
+        .is_ok_and(|a| subnets.iter().any(|&(net, mask)| u32::from(a) & mask == net))
+}
+
 fn observe(ifaces: &[VirtualIface], snap: &Snapshot) -> Vec<AdapterObs> {
     let mut out = Vec::with_capacity(ifaces.len());
     for iface in ifaces {
         let ips: HashSet<&str> = iface.addrs.iter().map(|a| a.ip.as_str()).collect();
+        let subnets: Vec<(u32, u32)> = iface
+            .addrs
+            .iter()
+            .filter_map(|a| subnet_of(&a.ip, a.prefix_len))
+            .collect();
         let mut obs = AdapterObs {
             name: iface.name.clone(),
             kind: iface.kind.clone(),
@@ -81,7 +102,11 @@ fn observe(ifaces: &[VirtualIface], snap: &Snapshot) -> Vec<AdapterObs> {
             }
             for c in &s.connections {
                 if ips.contains(c.local_ip.as_str()) && !ips.contains(c.remote_ip.as_str()) {
-                    obs.guest_ips.insert(c.remote_ip.clone());
+                    // A guest sits on the adapter's own subnet and reached the adapter's own
+                    // address; anything else (e.g. routed through it) is not exempted.
+                    if in_subnets(&c.remote_ip, &subnets) {
+                        obs.guest_ips.insert(c.remote_ip.clone());
+                    }
                     obs.guests.entry(key.clone()).or_insert_with(|| {
                         (
                             format!("{} {} ({})", s.proto, s.port, s.process_name),
@@ -164,8 +189,8 @@ impl VnetWatch {
         Self::default()
     }
 
-    /// True when the host's last snapshot showed `ip` connected to one of its virtual
-    /// adapters' own addresses, i.e. it is that host's VM, WSL instance or container.
+    /// True when the host's last snapshot showed `ip`, an address inside a virtual adapter's
+    /// subnet, connected to that adapter's own address: that host's VM, WSL or container.
     /// Being inside a virtual subnet is not enough: a LAN machine whose address overlaps a
     /// virtual subnet must still raise its non-Tailscale alert.
     pub fn is_guest_ip(&self, host_id: &str, ip: &str) -> bool {
@@ -491,5 +516,8 @@ mod tests {
         assert!(w.is_guest_ip("H", "10.200.9.9"));
         assert!(!w.is_guest_ip("H", "10.200.3.4"), "no longer connected");
         assert!(!w.is_guest_ip("H", "10.200.7.7"), "in the subnet but never seen on the adapter");
+        // Off-subnet address reaching the adapter IP is not exempted.
+        w.evaluate(&db, &alerts, "H", &with_guest("192.0.2.50"), t + 2);
+        assert!(!w.is_guest_ip("H", "192.0.2.50"));
     }
 }
