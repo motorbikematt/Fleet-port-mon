@@ -13,9 +13,13 @@ open.
 - Every listening TCP/UDP port, with owning process, command line, user, memory and uptime.
   Short-lived UDP sockets (browser QUIC, DNS client) are hidden.
 - Who is connected to each port, named by Tailscale peer where possible, with connection age.
-  LAN clients also show the name they give on the network (reverse lookup) and their MAC from
-  the agent's ARP cache. Both run on a background thread, are cached for minutes, send nothing
-  to the device, and are labels only: they never make a device count as a known machine.
+  LAN clients (IPv4, and IPv6 ones on a local link) also show the name they give on the
+  network (reverse lookup) and their MAC from the agent's neighbor table (ARP / IPv6
+  neighbor cache). An IPv6 address counts as LAN only if it is in that table or is link-local
+  or unique-local; other IPv6 addresses get no lookup. A name found for one of a device's
+  addresses is shown for all addresses with the same MAC. Lookups run on a background thread,
+  are cached for minutes, send nothing to the device, and are labels only: they never make a
+  device count as a known machine.
 - Shared `svchost.exe` listeners are named by the Windows service inside them
   (e.g. `:7680` Delivery Optimization).
 - SSH sessions and the process tree started inside each one; AI/LLM servers and CLI agents.

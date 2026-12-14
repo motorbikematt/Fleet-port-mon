@@ -1,16 +1,24 @@
-//! Name and MAC address of LAN devices that connect to this machine.
+//! Name and MAC address of LAN devices that connect to this machine, over IPv4 or IPv6.
 //!
-//! The name comes from a reverse lookup (`GetNameInfoW`, which uses DNS and the Windows
-//! name fallbacks) and the MAC from this machine's own ARP cache (`GetIpNetTable`). Nothing is
-//! sent to the device itself. A reverse lookup for an address with no record can block for
-//! seconds, so lookups run on one background thread and the collector only reads the cache.
+//! The MAC comes from this machine's own neighbor table (`GetIpNetTable2`: the IPv4 ARP cache
+//! and the IPv6 neighbor cache), and the name from a reverse lookup (`GetNameInfoW`, which uses
+//! DNS and the Windows name fallbacks). Nothing is sent to the device itself. A reverse lookup
+//! for an address with no record can block for seconds, so lookups run on one background thread
+//! and the collector only reads the cache.
+//!
+//! IPv6 LAN devices usually hold globally routable addresses, so "private" cannot be judged
+//! from the address. An IPv6 address is treated as a LAN device only when it is in the neighbor
+//! table (it is on a link this machine is attached to) or is link-local / unique-local. Other
+//! IPv6 addresses are internet hosts and get no lookup at all, so no reverse query about them
+//! leaves the machine. A device's IPv4 and IPv6 addresses share one MAC, so a name found for
+//! either is shown for both.
 //!
 //! Both values are whatever the device or the local network says about itself: they are shown
 //! as labels, never used to decide that an address is a known machine.
 
 use portwatch_core::LanDevice;
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
@@ -40,23 +48,38 @@ extern "system" {
 
 #[link(name = "iphlpapi")]
 extern "system" {
-    fn GetIpNetTable(pIpNetTable: *mut u8, pdwSize: *mut u32, bOrder: i32) -> u32;
+    fn GetIpNetTable2(Family: u16, Table: *mut *mut u8) -> u32;
+    fn FreeMibTable(Memory: *mut u8);
 }
 
 const NI_NAMEREQD: i32 = 0x04;
+const AF_UNSPEC: u16 = 0;
 const AF_INET: u16 = 2;
-/// MIB_IPNET_TYPE_INVALID: an ARP row Windows has marked unusable.
-const ARP_TYPE_INVALID: u32 = 2;
+const AF_INET6: u16 = 23;
 
+/// `MIB_IPNET_ROW2`: a neighbor-table row (x64 layout, 88 bytes).
 #[repr(C)]
 #[allow(non_snake_case)]
 #[derive(Clone, Copy)]
-struct MIB_IPNETROW {
-    dwIndex: u32,
-    dwPhysAddrLen: u32,
-    bPhysAddr: [u8; 8],
-    dwAddr: u32,
-    dwType: u32,
+struct MIB_IPNET_ROW2 {
+    /// SOCKADDR_INET: family u16, then SOCKADDR_IN or SOCKADDR_IN6 fields.
+    Address: [u8; 28],
+    InterfaceIndex: u32,
+    InterfaceLuid: u64,
+    PhysicalAddress: [u8; 32],
+    PhysicalAddressLength: u32,
+    /// NL_NEIGHBOR_STATE: 0 unreachable, 1 incomplete, 2 probe, 3 delay, 4 stale,
+    /// 5 reachable, 6 permanent.
+    State: u32,
+    Flags: u8,
+    ReachabilityTime: u32,
+}
+
+/// One neighbor-table entry: interface it was seen on and its MAC.
+#[derive(Clone, Debug, PartialEq)]
+struct Neighbor {
+    if_index: u32,
+    mac: String,
 }
 
 struct Entry {
@@ -68,7 +91,11 @@ struct Entry {
 struct Shared {
     entries: HashMap<String, Entry>,
     queued: HashSet<String>,
+    /// Name last found for each MAC, so a device's other addresses can show it too.
+    name_by_mac: HashMap<String, String>,
 }
+
+type LookupFn = fn(IpAddr) -> Option<LanDevice>;
 
 pub struct LanDeviceCache {
     shared: Arc<Mutex<Shared>>,
@@ -88,12 +115,13 @@ impl LanDeviceCache {
     }
 
     /// Last known name/MAC for `ip`. Queues a lookup when there is none yet or it is stale;
-    /// never waits for one.
+    /// never waits for one. A name found for another address with the same MAC fills in a
+    /// missing name.
     pub fn get(&self, ip: &str, now_ms: i64) -> Option<LanDevice> {
         let Ok(mut sh) = self.shared.lock() else {
             return None;
         };
-        let (current, due) = match sh.entries.get(ip) {
+        let (mut current, due) = match sh.entries.get(ip) {
             Some(e) => {
                 let ttl = if e.device.is_some() { FOUND_TTL_MS } else { EMPTY_TTL_MS };
                 (e.device.clone(), !(0..ttl).contains(&(now_ms - e.looked_up_ms)))
@@ -107,6 +135,11 @@ impl LanDeviceCache {
                 }
             }
         }
+        if let Some(d) = current.as_mut() {
+            if d.name.is_none() {
+                d.name = d.mac.as_ref().and_then(|m| sh.name_by_mac.get(m)).cloned();
+            }
+        }
         current
     }
 }
@@ -117,14 +150,17 @@ impl Default for LanDeviceCache {
     }
 }
 
-fn worker(rx: Receiver<String>, shared: Arc<Mutex<Shared>>, look: fn(Ipv4Addr) -> Option<LanDevice>) {
+fn worker(rx: Receiver<String>, shared: Arc<Mutex<Shared>>, look: LookupFn) {
     while let Ok(ip) = rx.recv() {
-        let device = ip.parse::<Ipv4Addr>().ok().and_then(look);
+        let device = parse_ip(&ip).and_then(look);
         let now_ms = now_ms();
         let Ok(mut sh) = shared.lock() else {
             return;
         };
         sh.queued.remove(&ip);
+        if let Some(LanDevice { name: Some(n), mac: Some(m) }) = &device {
+            sh.name_by_mac.insert(m.clone(), n.clone());
+        }
         sh.entries.insert(ip, Entry { device, looked_up_ms: now_ms });
         if sh.entries.len() > MAX_ENTRIES {
             if let Some(oldest) = sh
@@ -136,7 +172,15 @@ fn worker(rx: Receiver<String>, shared: Arc<Mutex<Shared>>, look: fn(Ipv4Addr) -
                 sh.entries.remove(&oldest);
             }
         }
+        if sh.name_by_mac.len() > MAX_ENTRIES {
+            sh.name_by_mac.clear();
+        }
     }
+}
+
+/// Parses a client address as the collector reports it, dropping any `%zone` suffix.
+fn parse_ip(s: &str) -> Option<IpAddr> {
+    s.split('%').next()?.parse().ok()
 }
 
 fn now_ms() -> i64 {
@@ -146,14 +190,31 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn lookup(ip: Ipv4Addr) -> Option<LanDevice> {
-    let name = reverse_name(ip);
-    let mac = arp_mac(ip);
+/// True for IPv6 addresses that can only be on a local network: link-local `fe80::/10` and
+/// unique-local `fc00::/7`.
+fn is_local_only_v6(ip: &Ipv6Addr) -> bool {
+    let s = ip.segments()[0];
+    (s & 0xffc0) == 0xfe80 || (s & 0xfe00) == 0xfc00
+}
+
+fn lookup(ip: IpAddr) -> Option<LanDevice> {
+    let neighbor = neighbor_for(ip);
+    let on_lan = match ip {
+        // The caller only asks about private IPv4 addresses.
+        IpAddr::V4(_) => true,
+        IpAddr::V6(v6) => neighbor.is_some() || is_local_only_v6(&v6),
+    };
+    if !on_lan {
+        return None;
+    }
+    let scope = neighbor.as_ref().map_or(0, |n| n.if_index);
+    let name = reverse_name(ip, scope);
+    let mac = neighbor.map(|n| n.mac);
     (name.is_some() || mac.is_some()).then_some(LanDevice { name, mac })
 }
 
 /// Name for `ip` from the system resolver, or `None` when there is no record.
-fn reverse_name(ip: Ipv4Addr) -> Option<String> {
+fn reverse_name(ip: IpAddr, scope_id: u32) -> Option<String> {
     static WSA: std::sync::Once = std::sync::Once::new();
     WSA.call_once(|| {
         let mut data = [0u8; 512];
@@ -161,10 +222,7 @@ fn reverse_name(ip: Ipv4Addr) -> Option<String> {
             WSAStartup(0x0202, data.as_mut_ptr());
         }
     });
-    // SOCKADDR_IN: family, port (unused), address, 8 bytes of zero padding.
-    let mut sa = [0u8; 16];
-    sa[0..2].copy_from_slice(&AF_INET.to_ne_bytes());
-    sa[4..8].copy_from_slice(&ip.octets());
+    let sa = sockaddr_bytes(ip, scope_id);
     let mut host = [0u16; 1025];
     let rc = unsafe {
         GetNameInfoW(
@@ -184,41 +242,73 @@ fn reverse_name(ip: Ipv4Addr) -> Option<String> {
     clean_name(&String::from_utf16_lossy(&host[..len]), ip)
 }
 
+/// SOCKADDR_IN (16 bytes) or SOCKADDR_IN6 (28 bytes) for `ip`, port 0.
+fn sockaddr_bytes(ip: IpAddr, scope_id: u32) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(v4) => {
+            let mut sa = vec![0u8; 16];
+            sa[0..2].copy_from_slice(&AF_INET.to_ne_bytes());
+            sa[4..8].copy_from_slice(&v4.octets());
+            sa
+        }
+        IpAddr::V6(v6) => {
+            let mut sa = vec![0u8; 28];
+            sa[0..2].copy_from_slice(&AF_INET6.to_ne_bytes());
+            sa[8..24].copy_from_slice(&v6.octets());
+            sa[24..28].copy_from_slice(&scope_id.to_ne_bytes());
+            sa
+        }
+    }
+}
+
 /// Keeps a looked-up name safe to display: printable characters only, bounded length, and
 /// not just the address echoed back.
-fn clean_name(raw: &str, ip: Ipv4Addr) -> Option<String> {
+fn clean_name(raw: &str, ip: IpAddr) -> Option<String> {
     let name: String = raw
         .chars()
         .filter(|c| !c.is_control())
         .take(MAX_NAME_CHARS)
         .collect();
     let name = name.trim().trim_end_matches('.').to_string();
-    (!name.is_empty() && name != ip.to_string()).then_some(name)
+    let echoed = parse_ip(&name) == Some(ip);
+    (!name.is_empty() && !echoed).then_some(name)
 }
 
-/// MAC for `ip` from this machine's ARP cache, as `aa:bb:cc:dd:ee:ff`. No ARP request is sent.
-fn arp_mac(ip: Ipv4Addr) -> Option<String> {
-    let mut size: u32 = 0;
-    unsafe {
-        let _ = GetIpNetTable(std::ptr::null_mut(), &mut size, 0);
+/// Address in a neighbor row, if it is IPv4 or IPv6.
+fn row_ip(row: &MIB_IPNET_ROW2) -> Option<IpAddr> {
+    let a = &row.Address;
+    match u16::from_ne_bytes([a[0], a[1]]) {
+        AF_INET => Some(IpAddr::V4(Ipv4Addr::new(a[4], a[5], a[6], a[7]))),
+        AF_INET6 => {
+            let mut o = [0u8; 16];
+            o.copy_from_slice(&a[8..24]);
+            Some(IpAddr::V6(Ipv6Addr::from(o)))
+        }
+        _ => None,
     }
-    if size < 4 {
+}
+
+/// This machine's neighbor-table entry for `ip` (IPv4 ARP or IPv6 neighbor cache). Entries
+/// that never resolved are skipped. No packet is sent.
+fn neighbor_for(ip: IpAddr) -> Option<Neighbor> {
+    let mut table: *mut u8 = std::ptr::null_mut();
+    if unsafe { GetIpNetTable2(AF_UNSPEC, &mut table) } != 0 || table.is_null() {
         return None;
     }
-    let alloc = size as usize + 1024;
-    let mut buf = vec![0u8; alloc];
-    size = alloc as u32;
-    if unsafe { GetIpNetTable(buf.as_mut_ptr(), &mut size, 0) } != 0 {
-        return None;
-    }
-    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    let row_sz = std::mem::size_of::<MIB_IPNETROW>();
-    let max_rows = (buf.len() - 4) / row_sz;
-    let want = u32::from_ne_bytes(ip.octets());
-    (0..count.min(max_rows))
-        .map(|i| unsafe { std::ptr::read_unaligned(buf.as_ptr().add(4 + i * row_sz) as *const MIB_IPNETROW) })
-        .find(|r| r.dwAddr == want && r.dwType != ARP_TYPE_INVALID)
-        .and_then(|r| format_mac(&r.bPhysAddr[..(r.dwPhysAddrLen as usize).min(8)]))
+    let found = unsafe {
+        let count = std::ptr::read_unaligned(table as *const u32) as usize;
+        // Rows start after NumEntries, padded to the row's 8-byte alignment.
+        let rows = table.add(8) as *const MIB_IPNET_ROW2;
+        (0..count)
+            .map(|i| std::ptr::read_unaligned(rows.add(i)))
+            .filter(|r| r.State >= 2 && row_ip(r) == Some(ip))
+            .find_map(|r| {
+                let len = (r.PhysicalAddressLength as usize).min(r.PhysicalAddress.len());
+                format_mac(&r.PhysicalAddress[..len]).map(|mac| Neighbor { if_index: r.InterfaceIndex, mac })
+            })
+    };
+    unsafe { FreeMibTable(table) };
+    found
 }
 
 fn format_mac(bytes: &[u8]) -> Option<String> {
@@ -232,14 +322,20 @@ fn format_mac(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn v4(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
     #[test]
     fn names_are_cleaned_and_bounded() {
-        let ip = Ipv4Addr::new(192, 0, 2, 50);
+        let ip = v4("192.0.2.50");
         assert_eq!(clean_name("desk-pc.lan.", ip).as_deref(), Some("desk-pc.lan"));
         assert_eq!(clean_name("bad\u{1b}[31mname\r\n", ip).as_deref(), Some("bad[31mname"));
         assert_eq!(clean_name("192.0.2.50", ip), None);
         assert_eq!(clean_name("   ", ip), None);
         assert_eq!(clean_name(&"x".repeat(500), ip).unwrap().len(), MAX_NAME_CHARS);
+        let ip6: IpAddr = "2001:db8::5".parse().unwrap();
+        assert_eq!(clean_name("2001:db8::5", ip6), None, "echoed IPv6 is not a name");
     }
 
     #[test]
@@ -250,14 +346,54 @@ mod tests {
     }
 
     #[test]
-    fn arp_row_layout_matches_windows() {
-        assert_eq!(std::mem::size_of::<MIB_IPNETROW>(), 24);
+    fn neighbor_row_layout_matches_windows() {
+        assert_eq!(std::mem::size_of::<MIB_IPNET_ROW2>(), 88);
+        assert_eq!(std::mem::offset_of!(MIB_IPNET_ROW2, InterfaceLuid), 32);
+        assert_eq!(std::mem::offset_of!(MIB_IPNET_ROW2, PhysicalAddress), 40);
+        assert_eq!(std::mem::offset_of!(MIB_IPNET_ROW2, State), 76);
     }
 
     #[test]
-    fn lookups_run_off_thread_and_are_cached() {
-        fn fake(ip: Ipv4Addr) -> Option<LanDevice> {
-            (ip.octets()[3] == 50).then(|| LanDevice { name: Some("desk-pc".into()), mac: None })
+    fn row_addresses_decode_for_both_families() {
+        let mut r = MIB_IPNET_ROW2 {
+            Address: [0; 28],
+            InterfaceIndex: 0,
+            InterfaceLuid: 0,
+            PhysicalAddress: [0; 32],
+            PhysicalAddressLength: 0,
+            State: 5,
+            Flags: 0,
+            ReachabilityTime: 0,
+        };
+        let s4 = sockaddr_bytes(v4("192.0.2.7"), 0);
+        r.Address[..16].copy_from_slice(&s4);
+        assert_eq!(row_ip(&r), Some(v4("192.0.2.7")));
+        let ip6: IpAddr = "2001:db8::7".parse().unwrap();
+        r.Address.copy_from_slice(&sockaddr_bytes(ip6, 3));
+        assert_eq!(row_ip(&r), Some(ip6));
+    }
+
+    #[test]
+    fn local_only_ipv6_ranges() {
+        let l = |s: &str| is_local_only_v6(&s.parse().unwrap());
+        assert!(l("fe80::1"));
+        assert!(l("fd12:3456::1"));
+        assert!(l("fc00::1"));
+        assert!(!l("2001:db8::1"));
+        assert!(!l("fec0::1"));
+        assert_eq!(parse_ip("fe80::1%12"), Some("fe80::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn lookups_run_off_thread_and_names_are_shared_by_mac() {
+        fn fake(ip: IpAddr) -> Option<LanDevice> {
+            let mac = Some("02:00:00:00:00:50".to_string());
+            match ip.to_string().as_str() {
+                "192.0.2.50" => Some(LanDevice { name: Some("desk-pc".into()), mac }),
+                // The same device's IPv6 address: MAC known, no reverse record.
+                "2001:db8::50" => Some(LanDevice { name: None, mac }),
+                _ => None,
+            }
         }
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = mpsc::sync_channel::<String>(QUEUE_DEPTH);
@@ -266,8 +402,9 @@ mod tests {
         let cache = LanDeviceCache { shared: Arc::clone(&shared), tx: Some(tx) };
 
         let now = now_ms();
-        assert!(cache.get("192.0.2.50", now).is_none(), "first call only queues");
-        assert!(cache.get("192.0.2.51", now).is_none());
+        for ip in ["192.0.2.50", "2001:db8::50", "2001:db8::99"] {
+            assert!(cache.get(ip, now).is_none(), "first call only queues");
+        }
         for _ in 0..200 {
             if shared.lock().unwrap().queued.is_empty() {
                 break;
@@ -275,18 +412,20 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(cache.get("192.0.2.50", now).unwrap().name.as_deref(), Some("desk-pc"));
-        assert!(cache.get("192.0.2.51", now).is_none(), "a miss is cached too");
+        let v6 = cache.get("2001:db8::50", now).unwrap();
+        assert_eq!(v6.name.as_deref(), Some("desk-pc"), "name shared through the MAC");
+        assert!(cache.get("2001:db8::99", now).is_none(), "a miss is cached too");
         assert!(shared.lock().unwrap().queued.is_empty(), "fresh entries are not re-queued");
 
         drop(cache);
         handle.join().unwrap();
     }
 
-    /// Looks up a real address: `PW_TEST_LAN_IP=<ip> cargo test -- --ignored lan_devices`.
+    /// Looks up a real address: `PW_TEST_LAN_IP=<ip> cargo test -- --ignored live_lookup`.
     #[test]
     #[ignore]
     fn live_lookup() {
-        let ip: Ipv4Addr = std::env::var("PW_TEST_LAN_IP").expect("set PW_TEST_LAN_IP").parse().unwrap();
+        let ip = parse_ip(&std::env::var("PW_TEST_LAN_IP").expect("set PW_TEST_LAN_IP")).unwrap();
         let t = std::time::Instant::now();
         println!("{:?} in {:?}", lookup(ip), t.elapsed());
     }

@@ -663,7 +663,12 @@ impl WinCollector {
                         .cmp(&a.active_count)
                         .then_with(|| a.port.cmp(&b.port))
                 });
-                let lan_device = if pc.identity.is_lan {
+                // Private IPv4 plus any non-Tailscale IPv6: IPv6 LAN devices usually hold
+                // global addresses, and the lookup itself checks they are on a local link.
+                let ipv6 = pc.identity.ip.contains(':');
+                let lan_device = if pc.identity.is_lan
+                    || (ipv6 && !pc.identity.is_local && !pc.identity.is_tailscale)
+                {
                     self.lan_devices.get(&pc.identity.ip, now_ms)
                 } else {
                     None
@@ -1145,6 +1150,9 @@ fn build_topology(
                 }
             } else if c.is_local {
                 "Loopback".to_string()
+            } else if c.lan_device.as_ref().is_some_and(|d| d.mac.is_some()) {
+                // In this machine's neighbor table, so on a local link (any IPv4 or IPv6).
+                "LAN".to_string()
             } else {
                 "LAN / External".to_string()
             };

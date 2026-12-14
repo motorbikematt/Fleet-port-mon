@@ -799,6 +799,8 @@
           ? `<span class="pill pill-tailscale">Tailscale${peer && peer.os ? ` · ${esc(peer.os)}` : ''}</span>`
           : c.isLocal
           ? '<span class="pill pill-neutral">Localhost</span>'
+          : c.lanDevice && c.lanDevice.mac
+          ? '<span class="pill pill-amber">LAN</span>'
           : '<span class="pill pill-amber">LAN / External</span>';
 
         const portsHtml = (c.ports || [])
