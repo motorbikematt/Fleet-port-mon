@@ -390,10 +390,20 @@ impl WinCollector {
                 let peers = &self.ts_cache.peers;
                 // Match `from` against the MagicDNS name, which Tailscale's control plane
                 // assigns and keeps unique, never the HostName a machine reports about itself.
+                // Only names inside this tailnet count: a machine shared in from another
+                // tailnet could carry the same first label, so it can match by IP only.
+                let suffix = self
+                    .ts_cache
+                    .self_info
+                    .as_ref()
+                    .map(|s| s.tailnet.trim_matches('.').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
                 let peer_name = |ip: &str| -> Option<String> {
+                    let suffix = suffix.as_deref()?;
                     let p = peers.get(&strip_v6_mapped(ip).to_ascii_lowercase())?;
-                    let short = p.dns_name.split('.').next().unwrap_or("");
-                    (!short.is_empty()).then(|| short.to_string())
+                    let fqdn = p.dns_name.trim_end_matches('.').to_ascii_lowercase();
+                    let short = fqdn.strip_suffix(suffix)?.strip_suffix('.')?;
+                    (!short.is_empty() && !short.contains('.')).then(|| short.to_string())
                 };
                 for login in &mut self.cached_ssh_logins {
                     label_ssh_login(login, &self.opts.ssh_keys, &local_minute_of_day, &peer_name);
