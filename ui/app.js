@@ -146,11 +146,17 @@
   }
 
   // "[NAME] 100.x.y.z" (chip + code) for an IP; plain code when the name is unknown.
-  function ipHtml(ip) {
+  // With `copy`, a small copy button follows the address.
+  function ipHtml(ip, copy = false) {
     const n = nameForIp(ip);
     const note = virtualNote(ip);
     const title = note ? ` title="${esc(virtualOwner(ip).adapter)}"` : '';
-    return `${n ? `${hostChip(n)} ` : ''}<code${title}>${esc(ip)}</code>${note ? ` <span class="ip-name">(${esc(note)})</span>` : ''}`;
+    return `${n ? `${hostChip(n)} ` : ''}<code${title}>${esc(ip)}</code>${copy ? copyIcon(ip) : ''}${note ? ` <span class="ip-name">(${esc(note)})</span>` : ''}`;
+  }
+
+  // Icon-only copy button; the shared [data-copy] click handler does the copying.
+  function copyIcon(text) {
+    return `<button class="copy-icon" type="button" data-copy="${esc(text)}" title="Copy ${esc(text)}" aria-label="Copy ${esc(text)}"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 11V3a1 1 0 0 1 1-1h7" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>`;
   }
 
   // Escapes text and adds " (NAME)" after every IPv4 (with optional :port) whose machine is
@@ -1165,7 +1171,7 @@
                     .map(
                       (c) => `<tr>
                         <td><strong>${esc(clientText(c, identityOf(snap)))}</strong>${c.sshUser ? `<br><span class="svc-hint">SSH: ${esc(c.sshUser)}</span>` : ''}</td>
-                        <td>${ipHtml(c.ip)}</td>
+                        <td>${ipHtml(c.ip, true)}</td>
                         <td>${c.activeCount}</td>
                         <td>${Object.entries(c.states || {}).map(([k, v]) => `${k}:${v}`).join(' ')}</td>
                       </tr>`
@@ -1192,8 +1198,8 @@
       $('#drawerTitle').textContent = clientText(c, identityOf(snap));
       $('#drawerBody').innerHTML = `
         <dl class="kv-grid">
-          <dt>IP Address</dt><dd>${ipHtml(c.ip)}</dd>
-          ${peer ? `<dt>Tailscale DNS</dt><dd><code>${esc(peer.dnsName || '—')}</code></dd>` : ''}
+          <dt>IP Address</dt><dd>${ipHtml(c.ip, true)}</dd>
+          ${peer ? `<dt>Tailscale DNS</dt><dd><code>${esc(peer.dnsName || '—')}</code>${peer.dnsName ? copyIcon(peer.dnsName) : ''}</dd>` : ''}
           ${peer ? `<dt>OS / Owner</dt><dd>${esc(peer.os || '—')} · ${esc(peer.userLogin || '—')}</dd>` : ''}
           ${c.sshUser ? `<dt>SSH User</dt><dd><strong>${esc(c.sshUser)}</strong></dd>` : ''}
           <dt>Connections</dt><dd>${c.activeCount} ESTABLISHED / ${c.totalCount} total</dd>
@@ -1418,10 +1424,23 @@
     }
   }
 
+  // True while the user has text highlighted on the page. Re-rendering replaces the DOM
+  // nodes the highlight sits on, which clears it before Ctrl+C can copy it.
+  function textSelected() {
+    const sel = window.getSelection && window.getSelection();
+    return !!sel && !sel.isCollapsed && sel.toString().trim() !== '';
+  }
+
   function applySnapshot(snap) {
     if (!snap || !snap.meta) return;
     if (snap.viewer && snap.viewer.hostColors) hostColors = snap.viewer.hostColors;
     state.snapshot = snap;
+    if (textSelected()) {
+      // Keep the data; draw it once the highlight is gone (see the selectionchange listener).
+      state.renderDeferred = true;
+      return;
+    }
+    state.renderDeferred = false;
     if (!state.selectedHostId && state.serverMode === 'hub') {
       state.selectedHostId = snap.meta.hostId;
     }
@@ -1754,6 +1773,9 @@
       loadHistoryAndAlerts();
     });
 
+    document.addEventListener('selectionchange', () => {
+      if (state.renderDeferred && !textSelected()) applySnapshot(state.snapshot);
+    });
     $('#drawerCloseBtn').addEventListener('click', closeDrawer);
     $('#drawerScrim').addEventListener('click', closeDrawer);
     $('#logsBtn').addEventListener('click', () => openDrawer('logs', 'logs'));

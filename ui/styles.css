@@ -733,3 +733,5 @@ table.data-table td.num, table.data-table th.num { text-align: right; }
 @media (max-width: 640px) {
   .kpi-grid, .cards-grid { grid-template-columns: 1fr; }
 }
+.copy-icon { display: inline-flex; align-items: center; justify-content: center; margin-left: 4px; padding: 2px 3px; vertical-align: middle; background: transparent; border: 1px solid transparent; border-radius: 4px; color: var(--text-dim); cursor: pointer; }
+.copy-icon:hover, .copy-icon:focus-visible { color: var(--text); border-color: var(--border-strong); background: rgba(148, 163, 184, 0.12); }
