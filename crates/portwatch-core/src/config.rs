@@ -35,6 +35,134 @@ pub struct AgentConfig {
     /// Absent means the feature is off and costs nothing.
     #[serde(default)]
     pub token_meter: Option<TokenMeterConfig>,
+    /// `[[watched_jobs]]`: scheduled jobs whose results this machine reports from the Event Log.
+    #[serde(default)]
+    pub watched_jobs: Vec<WatchedJob>,
+    /// `[ssh_keys."SHA256:..."]`: names for SSH keys seen in this machine's OpenSSH logins.
+    #[serde(default)]
+    pub ssh_keys: BTreeMap<String, SshKeyLabel>,
+}
+
+/// One `[[watched_jobs]]` entry: a scheduled job that reports each run to the Windows Event Log
+/// under its own source. PortWatch watches that source and flags failed and missed runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchedJob {
+    /// Short name shown on the dashboard, e.g. `agent-state-snapshot`.
+    pub name: String,
+    /// Event Log source (provider) the job writes, e.g. `AgentStateSnapshot`.
+    pub provider: String,
+    /// Event Log the source writes to.
+    #[serde(default = "default_job_log")]
+    pub log: String,
+    /// A run is expected at least this often...
+    #[serde(default = "default_job_every_hours")]
+    pub expect_every_hours: f64,
+    /// ...plus this much slack before the run counts as missed.
+    #[serde(default = "default_job_grace_hours")]
+    pub grace_hours: f64,
+    /// Event IDs that mean success / a run with problems / a failed run. An ID in none of the
+    /// lists is judged by the event's level (Information = ok, Warning = warn, Error = error).
+    #[serde(default)]
+    pub ok_ids: Vec<u32>,
+    #[serde(default)]
+    pub warn_ids: Vec<u32>,
+    #[serde(default)]
+    pub error_ids: Vec<u32>,
+}
+
+impl WatchedJob {
+    /// Checks the fields that end up inside an Event Log XPath query or on the dashboard.
+    pub fn validate(&self) -> Result<(), String> {
+        let ok_chars = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ' | '/'))
+        };
+        if !ok_chars(&self.name) {
+            return Err(format!("watched_jobs: invalid name {:?}", self.name));
+        }
+        if !ok_chars(&self.provider) || self.provider.contains('/') {
+            return Err(format!("watched_jobs {}: invalid provider {:?}", self.name, self.provider));
+        }
+        if !ok_chars(&self.log) {
+            return Err(format!("watched_jobs {}: invalid log {:?}", self.name, self.log));
+        }
+        if !(self.expect_every_hours > 0.0 && self.grace_hours >= 0.0) {
+            return Err(format!("watched_jobs {}: expect_every_hours must be > 0 and grace_hours >= 0", self.name));
+        }
+        Ok(())
+    }
+}
+
+/// `[ssh_keys."SHA256:<fingerprint>"]`: a name for one SSH key, and optionally when and from
+/// where it is expected to log in. A login outside either raises an alert.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SshKeyLabel {
+    pub label: String,
+    /// Local-time window `"HH:MM-HH:MM"` (may wrap past midnight) in which logins are expected.
+    #[serde(default)]
+    pub window: Option<String>,
+    /// Client IPs or Tailscale machine names the key is expected from (empty: any).
+    #[serde(default)]
+    pub from: Vec<String>,
+}
+
+/// Parses `"HH:MM-HH:MM"` into minutes after midnight.
+pub fn parse_time_window(s: &str) -> Option<(u32, u32)> {
+    let (a, b) = s.trim().split_once('-')?;
+    let mins = |t: &str| -> Option<u32> {
+        let (h, m) = t.trim().split_once(':')?;
+        let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+        (h < 24 && m < 60).then_some(h * 60 + m)
+    };
+    Some((mins(a)?, mins(b)?))
+}
+
+/// True when `minute` (after local midnight) falls inside `[start, end]`, wrapping midnight.
+pub fn minute_in_window(minute: u32, (start, end): (u32, u32)) -> bool {
+    if start <= end {
+        (start..=end).contains(&minute)
+    } else {
+        minute >= start || minute <= end
+    }
+}
+
+/// Validates every watched job and SSH key window in a config.
+pub fn validate_watch_config(
+    jobs: &[WatchedJob],
+    ssh_keys: &BTreeMap<String, SshKeyLabel>,
+) -> Result<(), String> {
+    let mut names = std::collections::HashSet::new();
+    for j in jobs {
+        j.validate()?;
+        if !names.insert(j.name.to_ascii_lowercase()) {
+            return Err(format!("watched_jobs: duplicate name {:?}", j.name));
+        }
+    }
+    for (fp, k) in ssh_keys {
+        if !fp.starts_with("SHA256:") {
+            return Err(format!("ssh_keys: key {fp:?} must be an OpenSSH SHA256 fingerprint (\"SHA256:...\")"));
+        }
+        if k.label.trim().is_empty() {
+            return Err(format!("ssh_keys {fp}: label is empty"));
+        }
+        if let Some(w) = &k.window {
+            if parse_time_window(w).is_none() {
+                return Err(format!("ssh_keys {fp}: window {w:?} is not \"HH:MM-HH:MM\""));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn default_job_log() -> String {
+    "Application".to_string()
+}
+fn default_job_every_hours() -> f64 {
+    24.0
+}
+fn default_job_grace_hours() -> f64 {
+    6.0
 }
 
 /// `[token_meter]` in agent.toml. The meter listens on `listen_host:listen_port` (default: this
@@ -127,6 +255,8 @@ impl Default for AgentConfig {
             enable_event_log: true,
             host_colors: merge_host_colors(BTreeMap::new()),
             token_meter: None,
+            watched_jobs: Vec::new(),
+            ssh_keys: BTreeMap::new(),
         }
     }
 }
@@ -138,6 +268,8 @@ impl AgentConfig {
         let mut cfg: Self =
             toml::from_str(&raw).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
         cfg.host_colors = merge_host_colors(std::mem::take(&mut cfg.host_colors));
+        validate_watch_config(&cfg.watched_jobs, &cfg.ssh_keys)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(cfg)
     }
 }
@@ -176,6 +308,12 @@ pub struct HubConfig {
     /// yellow, blue, red, magenta. Merged with the `PORTWATCH_HOST_COLORS` environment variable.
     #[serde(default)]
     pub host_colors: BTreeMap<String, String>,
+    /// Jobs on the hub machine itself (its built-in collector reports them); see `AgentConfig`.
+    #[serde(default)]
+    pub watched_jobs: Vec<WatchedJob>,
+    /// SSH key names for the hub machine's own OpenSSH logins; see `AgentConfig`.
+    #[serde(default)]
+    pub ssh_keys: BTreeMap<String, SshKeyLabel>,
 }
 
 impl Default for HubConfig {
@@ -196,6 +334,8 @@ impl Default for HubConfig {
             enable_etw: true,
             enable_event_log: true,
             host_colors: merge_host_colors(BTreeMap::new()),
+            watched_jobs: Vec::new(),
+            ssh_keys: BTreeMap::new(),
         }
     }
 }
@@ -207,6 +347,8 @@ impl HubConfig {
         let mut cfg: Self =
             toml::from_str(&raw).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
         cfg.host_colors = merge_host_colors(std::mem::take(&mut cfg.host_colors));
+        validate_watch_config(&cfg.watched_jobs, &cfg.ssh_keys)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(cfg)
     }
 }
@@ -257,4 +399,67 @@ fn default_watched_processes() -> Vec<String> {
 }
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HUB_TOML: &str = r#"
+[[watched_jobs]]
+name = "agent-state-snapshot"
+provider = "AgentStateSnapshot"
+ok_ids = [1000]
+warn_ids = [1003]
+error_ids = [1001, 1002]
+
+[ssh_keys."SHA256:RQ6GcLL/SwuGgaKX5uv77uBlcYevgb7v/wKxUrXckKY"]
+label = "agent-state-snapshot"
+window = "02:55-03:30"
+from = ["ExSoInc"]
+"#;
+
+    #[test]
+    fn parses_jobs_and_ssh_keys_with_defaults() {
+        let cfg: HubConfig = toml::from_str(HUB_TOML).unwrap();
+        assert!(validate_watch_config(&cfg.watched_jobs, &cfg.ssh_keys).is_ok());
+        let j = &cfg.watched_jobs[0];
+        assert_eq!((j.log.as_str(), j.expect_every_hours, j.grace_hours), ("Application", 24.0, 6.0));
+        let k = &cfg.ssh_keys["SHA256:RQ6GcLL/SwuGgaKX5uv77uBlcYevgb7v/wKxUrXckKY"];
+        assert_eq!((k.label.as_str(), k.from.len()), ("agent-state-snapshot", 1));
+    }
+
+    #[test]
+    fn old_configs_without_the_new_tables_still_load() {
+        let cfg: AgentConfig = toml::from_str("host_id = \"A\"").unwrap();
+        assert!(cfg.watched_jobs.is_empty() && cfg.ssh_keys.is_empty());
+    }
+
+    #[test]
+    fn rejects_provider_names_that_could_alter_the_xpath_query() {
+        let mut cfg: HubConfig = toml::from_str(HUB_TOML).unwrap();
+        cfg.watched_jobs[0].provider = "X'] or *[System[".into();
+        assert!(validate_watch_config(&cfg.watched_jobs, &cfg.ssh_keys).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_windows_fingerprints_and_duplicates() {
+        let mut cfg: HubConfig = toml::from_str(HUB_TOML).unwrap();
+        cfg.ssh_keys.values_mut().next().unwrap().window = Some("3am".into());
+        assert!(validate_watch_config(&cfg.watched_jobs, &cfg.ssh_keys).unwrap_err().contains("HH:MM"));
+        let cfg2: HubConfig = toml::from_str(&HUB_TOML.replace("SHA256:RQ6", "MD5:RQ6")).unwrap();
+        assert!(validate_watch_config(&cfg2.watched_jobs, &cfg2.ssh_keys).is_err());
+        let mut cfg3: HubConfig = toml::from_str(HUB_TOML).unwrap();
+        cfg3.watched_jobs.push(cfg3.watched_jobs[0].clone());
+        assert!(validate_watch_config(&cfg3.watched_jobs, &cfg3.ssh_keys).unwrap_err().contains("duplicate"));
+    }
+
+    #[test]
+    fn time_windows_wrap_midnight() {
+        let w = parse_time_window("23:30-00:30").unwrap();
+        assert!(minute_in_window(23 * 60 + 45, w) && minute_in_window(10, w) && !minute_in_window(12 * 60, w));
+        let d = parse_time_window("02:55-03:30").unwrap();
+        assert!(minute_in_window(3 * 60, d) && !minute_in_window(3 * 60 + 31, d));
+        assert!(parse_time_window("25:00-01:00").is_none());
+    }
 }

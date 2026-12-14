@@ -604,6 +604,8 @@ async fn run_agent_server(
         poll_interval_ms: cfg.poll_ms,
         watched_processes: cfg.watched_processes.clone(),
         enable_etw: cfg.enable_etw,
+        watched_jobs: cfg.watched_jobs.clone(),
+        ssh_keys: cfg.ssh_keys.clone(),
     });
 
     let mut log_files = Vec::new();
@@ -1263,6 +1265,8 @@ async fn run_hub_server(
         poll_interval_ms: cfg.poll_ms,
         watched_processes: cfg.watched_processes.clone(),
         enable_etw: cfg.enable_etw,
+        watched_jobs: cfg.watched_jobs.clone(),
+        ssh_keys: cfg.ssh_keys.clone(),
     });
 
     local_collector.set_log_info(log_info_for(
@@ -2081,6 +2085,8 @@ mod tests {
                 enable_etw: false,
                 enable_event_log: false,
                 host_colors: Default::default(),
+                watched_jobs: Vec::new(),
+                ssh_keys: Default::default(),
             };
 
             let agent_cfg = AgentConfig {
@@ -2097,6 +2103,8 @@ mod tests {
                 enable_event_log: false,
                 host_colors: Default::default(),
                 token_meter: None,
+                watched_jobs: Vec::new(),
+                ssh_keys: Default::default(),
             };
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);

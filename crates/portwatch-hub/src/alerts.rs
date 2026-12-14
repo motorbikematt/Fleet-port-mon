@@ -146,6 +146,49 @@ impl AlertEngine {
                         fired.push(rec);
                     }
                 }
+                // Watched jobs. The agent reports each run and each missed window exactly once
+                // (and never replays history after a restart), so no cooldown is needed.
+                "JobRun" if ev.severity == "warn" || ev.severity == "critical" => {
+                    let job = ev.process_name.as_deref().unwrap_or("job");
+                    let (rule, what) = if ev.severity == "critical" {
+                        ("job_failed", "failed")
+                    } else {
+                        ("job_problem", "finished with problems")
+                    };
+                    let cause = ev.summary.split_once("): ").map(|(_, c)| c).unwrap_or("");
+                    let title = if cause.is_empty() {
+                        format!("[{}] Job {job} {what}", ev.host_id)
+                    } else {
+                        format!("[{}] Job {job} {what}: {}", ev.host_id, truncate_chars(cause, 160))
+                    };
+                    if let Some(rec) = self.emit_alert(
+                        db, ev.ts, &ev.host_id, rule, &ev.severity, None, Some(job), &title, &ev.summary,
+                    ) {
+                        fired.push(rec);
+                    }
+                }
+                "JobOverdue" => {
+                    let job = ev.process_name.as_deref().unwrap_or("job");
+                    let title = format!("[{}] Job {job} missed its scheduled run", ev.host_id);
+                    if let Some(rec) = self.emit_alert(
+                        db, ev.ts, &ev.host_id, "job_missed", "warn", None, Some(job), &title, &ev.summary,
+                    ) {
+                        fired.push(rec);
+                    }
+                }
+                "SshLoginAccepted" if ev.severity == "warn" => {
+                    let ip = ev.remote_ip.as_deref().unwrap_or("unknown");
+                    let key = format!("{}:sshkey:{ip}", ev.host_id);
+                    if !self.allow_key(&key, ev.ts) {
+                        continue;
+                    }
+                    let title = format!("[{}] SSH key used unexpectedly from {ip}", ev.host_id);
+                    if let Some(rec) = self.emit_alert(
+                        db, ev.ts, &ev.host_id, "ssh_key_unexpected_use", "warn", Some(22), Some("sshd.exe"), &title, &ev.summary,
+                    ) {
+                        fired.push(rec);
+                    }
+                }
                 "AgentExited" => {
                     let pname = ev.process_name.as_deref().unwrap_or("");
                     if !self.watched_lower.contains(&pname.to_ascii_lowercase()) {
@@ -236,5 +279,80 @@ impl AlertEngine {
         }
         db.insert_alert(ts, host_id, rule_id, severity, port, process_name, title, detail)
             .ok()
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect::<String>() + "..."
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(event_type: &str, severity: &str, process: Option<&str>, summary: &str) -> DeltaEvent {
+        DeltaEvent {
+            id: "x".into(),
+            seq: 1,
+            ts: 1_000,
+            host_id: "EXSOINC".into(),
+            event_type: event_type.into(),
+            severity: severity.into(),
+            port: None,
+            proto: None,
+            pid: None,
+            process_name: process.map(String::from),
+            remote_ip: Some("10.10.0.46".into()),
+            peer_name: None,
+            exit_code: None,
+            intentional: false,
+            wildcard_bind: false,
+            summary: summary.into(),
+            detail_json: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn job_results_and_missed_runs_raise_alerts_with_the_cause() {
+        let db = HubDatabase::open_in_memory().unwrap();
+        let a = AlertEngine::new(&[], false);
+        let job = Some("agent-state-snapshot");
+        let fired = a.evaluate_deltas(
+            &db,
+            &[
+                ev("JobRun", "info", job, "agent-state-snapshot: OK (event 1000)"),
+                ev("JobRun", "warn", job, "agent-state-snapshot: finished with problems (event 1003): - PUSH FAILED to origin"),
+                ev("JobRun", "critical", job, "agent-state-snapshot: FAILED (event 1002): FAILED: git add -A failed"),
+                ev("JobOverdue", "warn", job, "agent-state-snapshot No successful run for 31h"),
+            ],
+            &|_, _| false,
+        );
+        let rules: Vec<&str> = fired.iter().map(|r| r.rule_id.as_str()).collect();
+        assert_eq!(rules, vec!["job_problem", "job_failed", "job_missed"], "an OK run raises nothing");
+        assert!(fired[0].detail.contains("PUSH FAILED to origin"));
+        assert_eq!(fired[0].title, "[EXSOINC] Job agent-state-snapshot finished with problems: - PUSH FAILED to origin");
+        assert_eq!(fired[1].severity, "critical");
+        assert!(fired[2].title.contains("missed its scheduled run"));
+    }
+
+    #[test]
+    fn unexpected_ssh_key_use_alerts_but_normal_logins_do_not() {
+        let db = HubDatabase::open_in_memory().unwrap();
+        let a = AlertEngine::new(&[], false);
+        let fired = a.evaluate_deltas(
+            &db,
+            &[
+                ev("SshLoginAccepted", "info", Some("sshd.exe"), "SSH login accepted"),
+                ev("SshLoginAccepted", "warn", Some("sshd.exe"), "SSH login accepted ... Unexpected: at 14:05, outside its window 02:55-03:30"),
+            ],
+            &|_, _| false,
+        );
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].rule_id, "ssh_key_unexpected_use");
+        assert!(fired[0].detail.contains("outside its window"));
     }
 }

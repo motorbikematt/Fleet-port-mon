@@ -103,6 +103,9 @@ impl Drop for OwnedHandle {
 
 pub struct OwnedEvtHandle(pub HANDLE);
 
+// Event Log handles are not tied to the thread that opened them.
+unsafe impl Send for OwnedEvtHandle {}
+
 impl Drop for OwnedEvtHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -683,6 +686,39 @@ extern "system" {
         PropertyCount: *mut DWORD,
     ) -> BOOL;
     pub fn EvtClose(Object: HANDLE) -> BOOL;
+    /// With a `SignalEvent` and no callback: Windows sets the event whenever a new record
+    /// matches `Query`; the caller drains them with `EvtNext` on the returned handle.
+    pub fn EvtSubscribe(
+        Session: HANDLE,
+        SignalEvent: HANDLE,
+        ChannelPath: *const u16,
+        Query: *const u16,
+        Bookmark: HANDLE,
+        Context: *mut c_void,
+        Callback: *const c_void,
+        Flags: DWORD,
+    ) -> HANDLE;
+}
+
+pub const EVT_SUBSCRIBE_TO_FUTURE_EVENTS: DWORD = 1;
+pub const WAIT_OBJECT_0: DWORD = 0;
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn CreateEventW(
+        lpEventAttributes: *const c_void,
+        bManualReset: BOOL,
+        bInitialState: BOOL,
+        lpName: *const u16,
+    ) -> HANDLE;
+    pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
+    pub fn ResetEvent(hEvent: HANDLE) -> BOOL;
+    pub fn SetEvent(hEvent: HANDLE) -> BOOL;
+    pub fn SystemTimeToTzSpecificLocalTime(
+        lpTimeZoneInformation: *const TIME_ZONE_INFORMATION,
+        lpUniversalTime: *const SYSTEMTIME,
+        lpLocalTime: *mut SYSTEMTIME,
+    ) -> BOOL;
 }
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {

@@ -25,9 +25,14 @@ timer or in the background, so a normal poll doesn't wait on them.
 - Shared `svchost.exe` listeners are named by the Windows service inside them
   (e.g. `:7680` Delivery Optimization).
 - SSH sessions and the process tree started inside each one; AI/LLM servers and CLI agents.
+- Recent OpenSSH logins with their real login time and the key used. Keys you name in
+  `[ssh_keys]` show by name, and a named key used outside its expected time window or from an
+  unexpected machine raises an alert.
+- Scheduled jobs you list in `[[watched_jobs]]` (see below): the result of each run and an
+  alert when a run fails, finishes with problems, or doesn't happen at all.
 - On the hub: event history in SQLite, alerts for new wildcard binds, non-Tailscale clients,
-  crashed watched processes and Tailscale IP changes. Alerts are also written to the Windows
-  Event Log (4001).
+  crashed watched processes, Tailscale IP changes, failed or missed scheduled jobs and SSH keys
+  used unexpectedly. Alerts are also written to the Windows Event Log (4001).
 - Host-only virtual adapters (Hyper-V switch, WSL, Docker, VirtualBox, VMware) are listed apart
   from LAN addresses. The hub learns each host's adapters, the ports bound to them and the
   services guests reach for 24 hours, then alerts once per new adapter, port or guest service.
@@ -105,6 +110,54 @@ machine you're on. Set them per config file:
 
 or with `PORTWATCH_HOST_COLORS`. Presets: cyan, green, yellow, blue, red, magenta; unlisted
 machines are magenta.
+
+### Watched scheduled jobs (optional)
+A job that reports each run to the Windows Event Log under its own source (for example a
+nightly backup script calling `EventLog.WriteEntry`) can be watched from `agent.toml`, or from
+`hub.toml` for jobs on the hub machine:
+
+```toml
+[[watched_jobs]]
+name = "agent-state-snapshot"     # shown on the dashboard
+provider = "AgentStateSnapshot"   # the job's Event Log source
+# log = "Application"
+# expect_every_hours = 24         # a successful run is expected this often...
+# grace_hours = 6                 # ...plus this much slack before it counts as missed
+ok_ids = [1000]                   # IDs in no list are judged by level:
+warn_ids = [1003]                 # Information = ok, Warning = problems, Error = failed
+error_ids = [1001, 1002]
+```
+
+- **On the dashboard:** a **Scheduled Jobs** list on the Visual Map (last run, result, the
+  cause line when it wasn't OK, next run due) and a status label on the machine's button on
+  the hub, e.g. `agent-state-snapshot ✓ 3:00 AM` or `... ✗ overdue`. Each run is a `JobRun`
+  event in History; a missed run is `JobOverdue`.
+- **Alerts:** `job_failed`, `job_problem` and `job_missed`, led by the job's own message.
+  An OK run raises nothing.
+- **Cost:** at startup, one filtered query per job (it scans the whole log: about 50 ms on a
+  20 MB Application log). After that the agent holds a live Event Log subscription and checks
+  it with a non-blocking wait each poll (under 1 µs while idle). If subscribing fails, it
+  falls back to one query every 10 minutes, shown as "polling" in the Logs panel.
+- The missed-run clock starts from the last successful run in the Event Log, so restarts
+  neither reset it nor replay old failures as new alerts.
+- Anything able to write to the Event Log under the job's source can fake a success, so treat
+  this as a check for failures and missed runs, not for tampering.
+
+### SSH key labels (optional)
+OpenSSH logs each public-key login with the key's fingerprint (`SHA256:...`). Name keys in
+`agent.toml` / `hub.toml`, and optionally say when and from where they are expected:
+
+```toml
+[ssh_keys."SHA256:AbC...xyz"]
+label = "agent-state-snapshot"
+window = "02:55-03:30"    # local time; may wrap past midnight
+from = ["ExSoInc"]        # client IPs or Tailscale machine names
+```
+
+The SSH & Agents tab shows the label in a **Key** column (unnamed keys show a shortened
+fingerprint). A labelled key used outside its window or from another machine turns red there,
+is a warning in History and raises an `ssh_key_unexpected_use` alert. Find a key's fingerprint
+with `ssh-keygen -lf <key>.pub`.
 
 ### Token meter (optional)
 The agent can meter a local llama.cpp server: a transparent HTTP/SSE proxy that records, for

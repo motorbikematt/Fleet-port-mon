@@ -735,3 +735,11 @@ table.data-table td.num, table.data-table th.num { text-align: right; }
 }
 .copy-icon { display: inline-flex; align-items: center; justify-content: center; margin-left: 4px; padding: 2px 3px; vertical-align: middle; background: transparent; border: 1px solid transparent; border-radius: 4px; color: var(--text-dim); cursor: pointer; }
 .copy-icon:hover, .copy-icon:focus-visible { color: var(--text); border-color: var(--border-strong); background: rgba(148, 163, 184, 0.12); }
+
+/* Scheduled jobs (watched_jobs) */
+.panel.hidden { display: none; }
+#overviewJobsPanel { margin-bottom: 16px; }
+.job-cause { color: #fca5a5; }
+.host-pill-btn .pill + .pill { margin-left: 4px; }
+.port-badge.cat-job { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.35); }
+#overviewJobsList .pill, .host-pill-btn .pill { white-space: nowrap; flex-shrink: 0; }

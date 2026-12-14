@@ -436,6 +436,7 @@
             <span class="host-dot ${h.online ? '' : 'offline'}"></span>
             ${hostChip(h.hostname)}
             <span class="pill pill-neutral">${h.listeningApps} ports · ${h.activeConnections} live · ${h.agentMemMb.toFixed(1)} MB</span>
+            ${(h.jobs || []).map(jobPill).join('')}
           </button>`
         )
         .join('');
@@ -628,7 +629,70 @@
     renderSparkline($('#sparkAgents'), hist.map((h) => h.activeAgentsCount), '#ec4899');
   }
 
+  // The line that says what happened: the first line, or the first item under it when the
+  // first line is a heading ending in ':' (same rule as the agent's cause_line).
+  function causeLine(msg) {
+    const lines = (msg || '').split('\n').map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) return '';
+    if (lines[0].endsWith(':') && lines[1]) return lines[1].replace(/^[-* ]+/, '');
+    return lines[0];
+  }
+
+  // Status of one watched job, in words plus a symbol (readable without telling colours apart).
+  function jobState(j) {
+    const ago = (ts) => (ts ? formatAgo(ts) : '');
+    switch (j.state) {
+      case 'ok':
+        return { cls: 'pill-ok', short: '✓', word: 'OK', detail: `last run ${formatWhen(j.lastEventTs)} (${ago(j.lastEventTs)})` };
+      case 'warn':
+        return { cls: 'pill-amber', short: '⚠', word: 'problems', detail: `last run ${formatWhen(j.lastEventTs)}` };
+      case 'error':
+        return { cls: 'pill-danger', short: '✗', word: 'failed', detail: `last run ${formatWhen(j.lastEventTs)}` };
+      case 'overdue': {
+        const since = j.lastOkTs ? `no success since ${formatWhen(j.lastOkTs)}` : 'no successful run seen yet';
+        return { cls: 'pill-danger', short: '✗', word: 'overdue', detail: since };
+      }
+      default:
+        return { cls: 'pill-neutral', short: '…', word: 'waiting', detail: 'no run seen yet' };
+    }
+  }
+
+  // Compact label for a host button: "agent-state-snapshot ✓ 3:00 AM" / "... ✗ overdue".
+  function jobPill(j) {
+    const st = jobState(j);
+    const when = j.state === 'ok' && j.lastEventTs ? ` ${new Date(j.lastEventTs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : ` ${st.word}`;
+    const firstLine = causeLine(j.message);
+    const tip = `${j.name}: ${st.word}, ${st.detail}${firstLine ? `\n${firstLine}` : ''}`;
+    return `<span class="pill ${st.cls}" title="${esc(tip)}">${esc(j.name)} ${st.short}${esc(when)}</span>`;
+  }
+
+  function renderJobsList(snap) {
+    const jobs = snap.jobs || [];
+    $('#overviewJobsPanel').classList.toggle('hidden', !jobs.length);
+    if (!jobs.length) return;
+    $('#overviewJobsList').innerHTML = jobs
+      .map((j) => {
+        const st = jobState(j);
+        const cause = j.state === 'ok' ? '' : causeLine(j.message);
+        const due = j.nextDueTs ? `next run due by ${formatWhen(j.nextDueTs)}` : '';
+        const streak = j.okStreak > 1 ? ` · ${j.okStreak} OK in a row` : '';
+        return `
+          <div class="compact-row" data-jump="history" title="${esc(j.message || '')}">
+            <div class="compact-left">
+              <span class="port-badge cat-job">job</span>
+              <div class="truncate">
+                <strong>${esc(j.name)}</strong> <span class="svc-hint">${esc(st.detail)}${esc(streak)}</span>
+                <div class="svc-hint truncate">${cause ? `<span class="job-cause">${esc(cause)}</span>` : esc(due)}</div>
+              </div>
+            </div>
+            <span class="pill ${st.cls}">${st.short} ${esc(st.word)}</span>
+          </div>`;
+      })
+      .join('');
+  }
+
   function renderOverviewLists(snap) {
+    renderJobsList(snap);
     const appPorts = (snap.services || []).filter((s) => s.category !== 'system').slice(0, 8);
     const portsHost = $('#overviewPortsList');
     portsHost.innerHTML = appPorts.length
@@ -915,17 +979,32 @@
     const logins = snap.recentSshLogins || [];
     loginsHost.innerHTML = logins.length
       ? `<table class="data-table">
-          <thead><tr><th>Time</th><th>User</th><th>Client IP</th><th>Method</th></tr></thead>
+          <thead><tr><th>Time</th><th>User</th><th>Client IP</th><th>Method</th><th>Key</th></tr></thead>
           <tbody>
             ${logins
               .slice(0, 12)
               .map(
-                (l) => `<tr><td>${l.tsMs ? whenHtml(l.tsMs) : esc(l.time || '—')}</td><td><strong>${esc(l.user)}</strong></td><td>${ipHtml(l.ip)}</td><td>${esc(l.method)}</td></tr>`
+                (l) => `<tr><td>${l.tsMs ? whenHtml(l.tsMs) : esc(l.time || '—')}</td><td><strong>${esc(l.user)}</strong></td><td>${ipHtml(l.ip)}</td><td>${esc(l.method)}</td><td>${sshKeyCell(l)}</td></tr>`
               )
               .join('')}
           </tbody>
         </table>`
       : '<div class="svc-hint">No recent OpenSSH/Operational events available.</div>';
+  }
+
+  // Key column: the [ssh_keys] label (red with the reason when used unexpectedly), else a
+  // shortened fingerprint, else a dash for password logins.
+  function sshKeyCell(l) {
+    if (l.keyLabel) {
+      return l.unexpected
+        ? `<span class="pill pill-danger" title="${esc(`Unexpected: ${l.unexpected}`)}">${esc(l.keyLabel)} ⚠</span>`
+        : `<span class="pill pill-ok" title="${esc(l.fingerprint || '')}">${esc(l.keyLabel)}</span>`;
+    }
+    if (l.fingerprint) {
+      const short = l.fingerprint.length > 18 ? `${l.fingerprint.slice(0, 18)}…` : l.fingerprint;
+      return `<span class="pill pill-neutral" title="${esc(`${l.keyType || ''} ${l.fingerprint}`.trim())}">${esc(short)}</span>`;
+    }
+    return '—';
   }
 
   function renderHistoryAndAlertsTab() {
@@ -1068,6 +1147,24 @@
     ['4001', 'Alert raised'],
   ];
 
+  // Event Log sources of the scheduled jobs this machine watches, with a ready-made command.
+  function jobSourcesHtml(snap, host) {
+    const jobs = snap.jobs || [];
+    if (!jobs.length) return '';
+    return `
+      <div>
+        <h4>Watched scheduled jobs</h4>
+        <p class="svc-hint">These jobs write their own results to the Application log; PortWatch reads them. Run on ${esc(host)}:</p>
+        ${jobs
+          .map((j) => {
+            const cmd = `Get-WinEvent -FilterHashtable @{ LogName='Application'; ProviderName='${j.provider}' } -MaxEvents 10 | Format-Table TimeCreated, Id, LevelDisplayName, Message -Wrap`;
+            return `<div class="svc-hint"><strong>${esc(j.name)}</strong>, source <code>${esc(j.provider)}</code>${j.watchMode === 'polling' ? ' (checked every 10 min: live subscription unavailable)' : ''}</div>
+              <div class="log-path"><code class="wrap">${esc(cmd)}</code>${copyBtn(cmd)}</div>`;
+          })
+          .join('')}
+      </div>`;
+  }
+
   function renderLogsDrawer(snap) {
     const host = hostKey(snap.meta.hostname) || 'this machine';
     const info = snap.meta.logInfo;
@@ -1104,7 +1201,7 @@
       <div>
         <h4>Event IDs</h4>
         <table class="data-table"><tbody>${EVENT_IDS.map(([id, what]) => `<tr><td><code>${id}</code></td><td>${esc(what)}</td></tr>`).join('')}</tbody></table>
-      </div>`;
+      </div>${jobSourcesHtml(snap, host)}`;
   }
 
   // Live TCP connections with a per-connection Close button (drops one connection, the

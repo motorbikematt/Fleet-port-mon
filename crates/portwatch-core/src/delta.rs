@@ -36,6 +36,19 @@ pub fn compute_snapshot_hash(
     sha256_hex(parts.join("|").as_bytes())
 }
 
+/// Folds watched-job state into a snapshot hash, so an agent's job result reaches the hub
+/// even when nothing else changed. With no jobs the hash is returned unchanged.
+pub fn extend_snapshot_hash_with_jobs(hash: String, jobs: &[crate::JobStatus]) -> String {
+    if jobs.is_empty() {
+        return hash;
+    }
+    let mut s = hash;
+    for j in jobs {
+        s.push_str(&format!("|J:{}:{}:{}", j.name, j.last_record_id, j.state));
+    }
+    sha256_hex(s.as_bytes())
+}
+
 #[derive(Debug, Clone)]
 struct CoalescedClientSlot {
     remote_ip: String,
@@ -469,7 +482,8 @@ impl DeltaEngine {
                 ts: login.ts_ms,
                 host_id: self.host_id.clone(),
                 event_type: "SshLoginAccepted".to_string(),
-                severity: "info".to_string(),
+                // A labelled key used outside its window or source is a warning (and an alert).
+                severity: if login.unexpected.is_some() { "warn" } else { "info" }.to_string(),
                 port: Some(22),
                 proto: Some("TCP".to_string()),
                 pid: None,
@@ -479,14 +493,29 @@ impl DeltaEngine {
                 exit_code: None,
                 intentional: false,
                 wildcard_bind: false,
-                summary: format!(
-                    "SSH login accepted for '{}' from {}:{} ({})",
-                    login.user, login.ip, login.port, login.method
-                ),
+                summary: {
+                    let key = match (&login.key_label, &login.fingerprint) {
+                        (Some(label), _) => format!(", key '{label}'"),
+                        (None, Some(fp)) => format!(", key {fp}"),
+                        _ => String::new(),
+                    };
+                    let mut s = format!(
+                        "SSH login accepted for '{}' from {}:{} ({}{key})",
+                        login.user, login.ip, login.port, login.method
+                    );
+                    if let Some(why) = &login.unexpected {
+                        s.push_str(&format!(". Unexpected: {why}"));
+                    }
+                    s
+                },
                 detail_json: serde_json::json!({
                     "user": login.user,
                     "method": login.method,
                     "remotePort": login.port,
+                    "keyType": login.key_type,
+                    "fingerprint": login.fingerprint,
+                    "keyLabel": login.key_label,
+                    "unexpected": login.unexpected,
                 })
                 .to_string(),
             });
@@ -586,6 +615,7 @@ mod tests {
             topology: TopologyGraph::default(),
             history: vec![],
             snapshot_hash: hash,
+            jobs: Vec::new(),
         }
     }
 

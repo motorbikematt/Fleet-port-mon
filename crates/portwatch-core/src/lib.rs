@@ -5,6 +5,7 @@ pub mod auth;
 pub mod classify;
 pub mod config;
 pub mod delta;
+pub mod jobs;
 pub mod redact;
 pub mod reject;
 
@@ -348,11 +349,47 @@ pub struct AgentEntry {
 pub struct SshLoginEvent {
     pub record_id: u64,
     pub time: String,
+    /// When the login happened (from the event's own timestamp), Unix ms.
     pub ts_ms: i64,
     pub method: String,
     pub user: String,
     pub ip: String,
     pub port: u16,
+    /// Key algorithm and OpenSSH fingerprint for public-key logins, e.g. `ED25519`,
+    /// `SHA256:...`. Absent for password logins and from older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// Name given to this key in `[ssh_keys]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_label: Option<String>,
+    /// Why this login was outside the key's expected window or source, if it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unexpected: Option<String>,
+}
+
+/// Latest known state of one `[[watched_jobs]]` entry, reported by the machine it runs on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobStatus {
+    pub name: String,
+    pub provider: String,
+    /// `ok`, `warn`, `error`, `overdue` or `waiting` (no run seen yet, not due yet).
+    pub state: String,
+    pub last_event_id: Option<u32>,
+    /// When the last run reported (Unix ms).
+    pub last_event_ts: Option<i64>,
+    pub last_record_id: u64,
+    pub last_ok_ts: Option<i64>,
+    /// When the next run is due at the latest, including the grace period (Unix ms).
+    pub next_due_ts: i64,
+    /// The last run's message, secrets masked and length-capped. First line = the cause.
+    pub message: String,
+    /// Successful runs in a row, newest first.
+    pub ok_streak: u32,
+    /// `live` (Event Log subscription) or `polling` (fallback after a subscription failure).
+    pub watch_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -447,6 +484,9 @@ pub struct Snapshot {
     pub topology: TopologyGraph,
     pub history: Vec<HistoryPoint>,
     pub snapshot_hash: String,
+    /// `[[watched_jobs]]` state; empty (and omitted) when none are configured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<JobStatus>,
 }
 
 // Double-verification management protocol models
@@ -643,4 +683,7 @@ pub struct HostStatusSummary {
     /// Host-only virtual adapters the host last reported (empty for older agents).
     #[serde(default)]
     pub virtual_ifaces: Vec<VirtualIface>,
+    /// Watched scheduled jobs on this host, for the status label on its host button.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<JobStatus>,
 }

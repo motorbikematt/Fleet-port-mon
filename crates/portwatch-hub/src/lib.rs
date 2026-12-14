@@ -343,6 +343,7 @@ impl HubService {
                     active_agents: agents,
                     lan_ips,
                     virtual_ifaces,
+                    jobs: r.snapshot.as_ref().map(|s| s.jobs.clone()).unwrap_or_default(),
                 }
             })
             .collect();

@@ -154,6 +154,14 @@
           </div>
         </div>
 
+        <div id="overviewJobsPanel" class="panel hidden">
+          <div class="panel-header">
+            <h2>Scheduled Jobs</h2>
+            <button class="link-btn" data-jump="history" type="button">Run history →</button>
+          </div>
+          <div id="overviewJobsList" class="compact-list"></div>
+        </div>
+
         <div class="overview-split">
           <div class="panel">
             <div class="panel-header">
@@ -280,6 +288,8 @@
               <option value="AgentStarted">AgentStarted</option>
               <option value="AgentExited">AgentExited</option>
               <option value="SshLoginAccepted">SshLoginAccepted</option>
+              <option value="JobRun">JobRun</option>
+              <option value="JobOverdue">JobOverdue</option>
             </select>
           </div>
           <div id="historyContainer" class="mini-table-wrap"></div>

@@ -2,6 +2,7 @@ pub mod control;
 pub mod etw;
 pub mod eventlog;
 pub mod ffi;
+pub mod jobs;
 pub mod lan_devices;
 pub mod processes;
 pub mod services;
@@ -9,9 +10,11 @@ pub mod sockets;
 pub mod tailscale;
 
 use etw::EtwProcessWatcher;
-use eventlog::query_recent_openssh_logins;
+use eventlog::{label_ssh_login, local_minute_of_day, query_recent_openssh_logins};
+use jobs::{JobUpdate, JobWatchers};
 use portwatch_core::classify::*;
-use portwatch_core::delta::{compute_snapshot_hash, DeltaEngine};
+use portwatch_core::config::{SshKeyLabel, WatchedJob};
+use portwatch_core::delta::{compute_snapshot_hash, extend_snapshot_hash_with_jobs, DeltaEngine};
 use portwatch_core::*;
 use processes::{host_memory_and_uptime, ProcessRecord, ProcessScanner};
 use services::ServicePidCache;
@@ -67,6 +70,10 @@ pub struct WinCollectorOptions {
     pub poll_interval_ms: u64,
     pub watched_processes: Vec<String>,
     pub enable_etw: bool,
+    /// `[[watched_jobs]]` from the config (already validated).
+    pub watched_jobs: Vec<WatchedJob>,
+    /// `[ssh_keys]` from the config (already validated).
+    pub ssh_keys: BTreeMap<String, SshKeyLabel>,
 }
 
 pub struct WinCollector {
@@ -92,6 +99,7 @@ pub struct WinCollector {
     /// Rejection history events, kept apart so a burst cannot crowd out real host events.
     pending_rejections: Vec<String>,
     rejections_not_shown: u64,
+    job_watchers: JobWatchers,
 }
 
 /// Rejection history events kept per collect cycle (more are summarized in one line).
@@ -226,8 +234,10 @@ impl WinCollector {
         };
         let proc_scanner = ProcessScanner::new(&opts.watched_processes);
         let delta_engine = DeltaEngine::new(opts.host_id.clone(), 10_000);
+        let job_watchers = JobWatchers::start(&opts.watched_jobs, now_unix_ms());
 
         Self {
+            job_watchers,
             opts,
             self_pid: std::process::id(),
             proc_scanner,
@@ -317,6 +327,43 @@ impl WinCollector {
         }
     }
 
+    /// A history event for one job run (`JobRun`) or a missed run (`JobOverdue`). The hub
+    /// alerts on the `warn` and `critical` ones.
+    fn job_delta(&mut self, update: JobUpdate) -> DeltaEvent {
+        match update {
+            JobUpdate::Run { job, run } => {
+                let (severity, word) = match run.state {
+                    "error" => ("critical", "FAILED"),
+                    "warn" => ("warn", "finished with problems"),
+                    _ => ("info", "OK"),
+                };
+                let first = portwatch_core::jobs::cause_line(&run.record.message);
+                let summary = if first.is_empty() {
+                    format!("{job}: {word} (event {})", run.record.event_id)
+                } else {
+                    format!("{job}: {word} (event {}): {first}", run.record.event_id)
+                };
+                let mut ev = self.delta_engine.host_event(run.record.ts_ms, "JobRun", severity, summary);
+                ev.process_name = Some(job.clone());
+                ev.detail_json = serde_json::json!({
+                    "job": job,
+                    "state": run.state,
+                    "eventId": run.record.event_id,
+                    "recordId": run.record.record_id,
+                    "message": run.record.message,
+                })
+                .to_string();
+                ev
+            }
+            JobUpdate::Overdue { job, message } => {
+                let mut ev = self.delta_engine.host_event(now_unix_ms(), "JobOverdue", "warn", message);
+                ev.process_name = Some(job.clone());
+                ev.detail_json = serde_json::json!({ "job": job, "state": "overdue" }).to_string();
+                ev
+            }
+        }
+    }
+
     pub fn collect(&mut self, hub_connected: bool) -> (Snapshot, Vec<DeltaEvent>) {
         let t0 = Instant::now();
         let now_ms = now_unix_ms();
@@ -339,8 +386,25 @@ impl WinCollector {
         if self.last_ssh_query_ms == 0 || now_ms - self.last_ssh_query_ms >= 15_000 {
             self.last_ssh_query_ms = now_ms;
             self.cached_ssh_logins = query_recent_openssh_logins(24);
+            if !self.opts.ssh_keys.is_empty() {
+                let peers = &self.ts_cache.peers;
+                let peer_name = |ip: &str| -> Option<String> {
+                    let p = peers.get(&strip_v6_mapped(ip).to_ascii_lowercase())?;
+                    let name = if !p.host_name.is_empty() { &p.host_name } else { &p.dns_name };
+                    let short = name.split('.').next().unwrap_or("");
+                    (!short.is_empty()).then(|| short.to_string())
+                };
+                for login in &mut self.cached_ssh_logins {
+                    label_ssh_login(login, &self.opts.ssh_keys, &local_minute_of_day, &peer_name);
+                }
+            }
         }
         mark("sshLog", &mut phases);
+
+        // Watched jobs: a non-blocking check of each job's Event Log subscription.
+        let job_updates = self.job_watchers.poll(now_ms);
+        let job_statuses = self.job_watchers.statuses(now_ms);
+        mark("jobs", &mut phases);
 
         let (proc_map, exited_info) = self.proc_scanner.scan(now_ms);
         self.latest_procs = proc_map.clone();
@@ -909,7 +973,8 @@ impl WinCollector {
             .lan_ifaces
             .get(now_ms, tailscale::detect_lan_and_virtual);
         mark("lanIfaces", &mut phases);
-        let snapshot_hash = compute_snapshot_hash(&services, &agents);
+        let snapshot_hash =
+            extend_snapshot_hash_with_jobs(compute_snapshot_hash(&services, &agents), &job_statuses);
         mark("hash", &mut phases);
         phases.push(("total", t0.elapsed().as_micros() as u64));
         let collect_stats = self.phase_stats.record(&phases);
@@ -954,9 +1019,13 @@ impl WinCollector {
             topology,
             history: self.history.iter().cloned().collect(),
             snapshot_hash,
+            jobs: job_statuses,
         };
 
         let mut deltas = self.delta_engine.process_snapshot(&snapshot, &exited_info);
+        for update in job_updates {
+            deltas.push(self.job_delta(update));
+        }
         if let Some((severity, msg)) = ts_ip_warning {
             // Surface it three ways: Windows Event Log, this host's history, and (via the
             // delta push) a hub alert. Never only a log line nobody reads.
