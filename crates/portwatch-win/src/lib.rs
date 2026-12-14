@@ -2,6 +2,7 @@ pub mod control;
 pub mod etw;
 pub mod eventlog;
 pub mod ffi;
+pub mod lan_devices;
 pub mod processes;
 pub mod services;
 pub mod sockets;
@@ -52,7 +53,7 @@ fn keep_socket(
         let client_only = !names.is_empty()
             && names
                 .iter()
-                .all(|n| CLIENT_ONLY_UDP_SERVICES.iter().any(|c| n.eq_ignore_ascii_case(c)));
+                .all(|n| CLIENT_ONLY_UDP_SERVICES.iter().any(|c| n.name.eq_ignore_ascii_case(c)));
         if client_only {
             return false;
         }
@@ -84,6 +85,7 @@ pub struct WinCollector {
     phase_stats: PhaseAccumulator,
     ts_ip: TailscaleIpWatch,
     lan_ifaces: LanIfaceCache,
+    lan_devices: lan_devices::LanDeviceCache,
     /// Host events raised outside the collector (e.g. by the token meter), emitted on the next
     /// collect as (event_type, severity, message, also_write_event_log).
     pending_host_events: Vec<(String, String, String, bool)>,
@@ -242,6 +244,7 @@ impl WinCollector {
             phase_stats: PhaseAccumulator::default(),
             ts_ip: TailscaleIpWatch::default(),
             lan_ifaces: LanIfaceCache::default(),
+            lan_devices: lan_devices::LanDeviceCache::new(),
             pending_host_events: Vec::new(),
             pending_rejections: Vec::new(),
             rejections_not_shown: 0,
@@ -425,7 +428,11 @@ impl WinCollector {
                     .unwrap_or_else(|| if s.pid == 4 { "System".to_string() } else { format!("PID {}", s.pid) });
                 let cmd = proc_opt.map(|p| p.cmd.clone()).unwrap_or_default();
                 let category = classify_service_category(&pname, &cmd, s.local_port).to_string();
-                let hint = extract_command_hint(&pname, &cmd, Some(s.local_port));
+                let mut hint = extract_command_hint(&pname, &cmd, Some(s.local_port));
+                if hint.is_empty() && pname.eq_ignore_ascii_case("svchost.exe") {
+                    // A shared service host says nothing by name; report the service(s) inside.
+                    hint = self.svc_cache.label_for(s.pid, now_ms);
+                }
                 let is_prot = is_protected_process(s.pid, &pname, &protected_pids);
                 let caution = if pname.to_ascii_lowercase().starts_with("sshd") {
                     Some("ssh-daemon".to_string())
@@ -656,6 +663,11 @@ impl WinCollector {
                         .cmp(&a.active_count)
                         .then_with(|| a.port.cmp(&b.port))
                 });
+                let lan_device = if pc.identity.is_lan {
+                    self.lan_devices.get(&pc.identity.ip, now_ms)
+                } else {
+                    None
+                };
                 ClientEntry {
                     ip: pc.identity.ip,
                     display_name: pc.identity.display_name,
@@ -667,6 +679,7 @@ impl WinCollector {
                     ssh_method: pc.identity.ssh_method,
                     active_count: pc.active_count,
                     total_count: pc.total_count,
+                    lan_device,
                     ports,
                     states: pc.states,
                 }
@@ -1084,9 +1097,14 @@ fn build_topology(
     clients: &[ClientEntry],
     agents: &[AgentEntry],
 ) -> TopologyGraph {
-    let topo_services: Vec<TopoServiceNode> = services
+    // Services with live connections take slots first, so every drawn client has its line.
+    let mut candidates: Vec<&ServiceEntry> = services
         .iter()
         .filter(|s| s.category != "system" || s.active_count > 0)
+        .collect();
+    candidates.sort_by_key(|s| s.active_count == 0);
+    let topo_services: Vec<TopoServiceNode> = candidates
+        .into_iter()
         .take(14)
         .map(|s| TopoServiceNode {
             id: s.id.clone(),

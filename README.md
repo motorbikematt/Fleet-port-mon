@@ -13,6 +13,11 @@ open.
 - Every listening TCP/UDP port, with owning process, command line, user, memory and uptime.
   Short-lived UDP sockets (browser QUIC, DNS client) are hidden.
 - Who is connected to each port, named by Tailscale peer where possible, with connection age.
+  LAN clients also show the name they give on the network (reverse lookup) and their MAC from
+  the agent's ARP cache. Both run on a background thread, are cached for minutes, send nothing
+  to the device, and are labels only: they never make a device count as a known machine.
+- Shared `svchost.exe` listeners are named by the Windows service inside them
+  (e.g. `:7680` Delivery Optimization).
 - SSH sessions and the process tree started inside each one; AI/LLM servers and CLI agents.
 - On the hub: event history in SQLite, alerts for new wildcard binds, non-Tailscale clients,
   crashed watched processes and Tailscale IP changes.

@@ -263,6 +263,21 @@ pub struct ClientEntry {
     pub total_count: usize,
     pub ports: Vec<ClientPortRollup>,
     pub states: BTreeMap<String, usize>,
+    /// Name and MAC the agent found for a LAN client. Self-reported by the device or the local
+    /// network, so it is a label only, never proof of which machine this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_device: Option<LanDevice>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanDevice {
+    /// Reverse-lookup name (DNS or Windows name fallbacks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// MAC from the agent's ARP cache, `aa:bb:cc:dd:ee:ff`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

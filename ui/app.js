@@ -205,10 +205,23 @@
     return machine && hostKey(machine) === id.source ? ' (self)' : '';
   }
 
-  // Plain-text client name for pills, drawers and tables: "[HOST] (local)" or the server's name.
+  // Name a LAN device gave for itself (reverse lookup on the agent). Shown as a label only:
+  // it never makes a device count as one of the known machines.
+  function lanDeviceName(c) {
+    return (c && c.lanDevice && c.lanDevice.name) || '';
+  }
+
+  // Plain-text client name for pills, drawers and tables: "[HOST] (local)", a LAN device's own
+  // name, or the server's name.
   function clientText(c, id) {
     const machine = clientMachine(c, id);
-    return machine ? `[${hostKey(machine)}]${clientSuffix(c, machine, id)}` : c.displayName;
+    return machine ? `[${hostKey(machine)}]${clientSuffix(c, machine, id)}` : lanDeviceName(c) || c.displayName;
+  }
+
+  // "svchost" alone says nothing; name the Windows service inside it when the agent knows it.
+  function portProcessLabel(p) {
+    const proc = (p.processName || '').replace(/\.exe$/i, '');
+    return /^svchost$/i.test(proc) && p.hint ? `${proc} · ${p.hint}` : proc;
   }
 
   let lastThemeKey = '';
@@ -523,7 +536,7 @@
         const nodeFill = t ? `fill: ${t.bg}` : 'fill: var(--bg-card)';
         const tag = clientIsYou(full, machine, id);
         const shortTag = tag === 'hub relay' ? ' · hub' : tag ? ' · you' : clientSuffix(full, machine, id);
-        const label = machine ? `[${hostKey(machine)}]${shortTag}` : item.label;
+        const label = machine ? `[${hostKey(machine)}]${shortTag}` : lanDeviceName(full) || item.label;
         const sub = item.sshUser ? `${item.sshUser} · ${item.ip}` : `${item.sub} · ${item.ip}`;
         return `
           <g class="topo-node" data-drawer-type="client" data-drawer-id="${esc(item.ip)}">
@@ -773,9 +786,13 @@
         // Name each client as the machine it is, in that machine's colours. "Localhost" means
         // the data source, which is not the viewer's machine when viewing remotely.
         const machine = clientMachine(c, id);
+        const devName = lanDeviceName(c);
         const nameHtml = machine
           ? `${hostChip(machine)}${clientSuffix(c, machine, id) ? ` <span class="svc-hint">${clientSuffix(c, machine, id).trim()}</span>` : ''}`
+          : devName
+          ? `${esc(devName)} <span class="svc-hint" title="Name the device gave for itself on the network">(device name)</span>`
           : esc(c.displayName);
+        const mac = c.lanDevice && c.lanDevice.mac;
         const youText = clientIsYou(c, machine, id);
         const youTag = youText ? ` <span class="you-tag">${youText}</span>` : '';
         const badge = c.isTailscale
@@ -788,7 +805,7 @@
           .map(
             (p) => `
             <span class="port-badge cat-${esc(p.category)}" data-drawer-type="service" data-drawer-id="${esc(p.serviceId)}" style="cursor:pointer">
-              :${p.port} ${esc(p.processName.replace(/\.exe$/i, ''))} (×${p.activeCount || p.totalCount})
+              :${p.port} ${esc(portProcessLabel(p))} (×${p.activeCount || p.totalCount})
             </span>`
           )
           .join(' ');
@@ -798,7 +815,7 @@
             <div class="svc-card-top">
               <div>
                 <div class="svc-title">${nameHtml}${youTag}</div>
-                <div class="svc-hint"><code>${esc(c.ip)}</code>${peer && peer.userLogin ? ` · ${esc(peer.userLogin)}` : ''}</div>
+                <div class="svc-hint"><code>${esc(c.ip)}</code>${mac ? ` · MAC <code>${esc(mac)}</code>` : ''}${peer && peer.userLogin ? ` · ${esc(peer.userLogin)}` : ''}</div>
               </div>
               <span class="pill ${c.activeCount > 0 ? 'pill-ok' : 'pill-neutral'}">${c.activeCount} live / ${c.totalCount} total</span>
             </div>
@@ -1199,6 +1216,9 @@
       $('#drawerBody').innerHTML = `
         <dl class="kv-grid">
           <dt>IP Address</dt><dd>${ipHtml(c.ip, true)}</dd>
+          ${lanDeviceName(c) ? `<dt>Device name</dt><dd><code>${esc(lanDeviceName(c))}</code>${copyIcon(lanDeviceName(c))} <span class="svc-hint">(reported by the device)</span></dd>` : ''}
+          ${c.lanDevice && c.lanDevice.mac ? `<dt>MAC address</dt><dd><code>${esc(c.lanDevice.mac)}</code>${copyIcon(c.lanDevice.mac)}</dd>` : ''}
+          ${c.isLan && !c.lanDevice ? '<dt>Device</dt><dd class="svc-hint">No name or MAC found yet (lookups repeat every few minutes)</dd>' : ''}
           ${peer ? `<dt>Tailscale DNS</dt><dd><code>${esc(peer.dnsName || '—')}</code>${peer.dnsName ? copyIcon(peer.dnsName) : ''}</dd>` : ''}
           ${peer ? `<dt>OS / Owner</dt><dd>${esc(peer.os || '—')} · ${esc(peer.userLogin || '—')}</dd>` : ''}
           ${c.sshUser ? `<dt>SSH User</dt><dd><strong>${esc(c.sshUser)}</strong></dd>` : ''}
@@ -1210,7 +1230,7 @@
             <thead><tr><th>Port</th><th>Service</th><th>Live</th><th>Total</th></tr></thead>
             <tbody>
               ${(c.ports || [])
-                .map((p) => `<tr><td><code>:${p.port}</code></td><td>${esc(p.processName)}</td><td>${p.activeCount}</td><td>${p.totalCount}</td></tr>`)
+                .map((p) => `<tr><td><code>:${p.port}</code></td><td>${esc(portProcessLabel(p))}</td><td>${p.activeCount}</td><td>${p.totalCount}</td></tr>`)
                 .join('')}
             </tbody>
           </table>
