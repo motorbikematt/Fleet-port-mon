@@ -102,7 +102,8 @@ pub struct SshKeyLabel {
     /// Local-time window `"HH:MM-HH:MM"` (may wrap past midnight) in which logins are expected.
     #[serde(default)]
     pub window: Option<String>,
-    /// Client IPs or Tailscale machine names the key is expected from (empty: any).
+    /// Client IPs, or Tailscale MagicDNS names (first label, assigned by the control plane),
+    /// the key is expected from (empty: any).
     #[serde(default)]
     pub from: Vec<String>,
 }

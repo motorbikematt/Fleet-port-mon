@@ -388,10 +388,11 @@ impl WinCollector {
             self.cached_ssh_logins = query_recent_openssh_logins(24);
             if !self.opts.ssh_keys.is_empty() {
                 let peers = &self.ts_cache.peers;
+                // Match `from` against the MagicDNS name, which Tailscale's control plane
+                // assigns and keeps unique, never the HostName a machine reports about itself.
                 let peer_name = |ip: &str| -> Option<String> {
                     let p = peers.get(&strip_v6_mapped(ip).to_ascii_lowercase())?;
-                    let name = if !p.host_name.is_empty() { &p.host_name } else { &p.dns_name };
-                    let short = name.split('.').next().unwrap_or("");
+                    let short = p.dns_name.split('.').next().unwrap_or("");
                     (!short.is_empty()).then(|| short.to_string())
                 };
                 for login in &mut self.cached_ssh_logins {

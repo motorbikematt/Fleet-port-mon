@@ -151,7 +151,7 @@ OpenSSH logs each public-key login with the key's fingerprint (`SHA256:...`). Na
 [ssh_keys."SHA256:AbC...xyz"]
 label = "agent-state-snapshot"
 window = "02:55-03:30"    # local time; may wrap past midnight
-from = ["ExSoInc"]        # client IPs or Tailscale machine names
+from = ["exsoinc"]        # client IPs or Tailscale MagicDNS names (first label)
 ```
 
 The SSH & Agents tab shows the label in a **Key** column (unnamed keys show a shortened

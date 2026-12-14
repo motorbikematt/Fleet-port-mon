@@ -1157,9 +1157,14 @@
         <p class="svc-hint">These jobs write their own results to the Application log; PortWatch reads them. Run on ${esc(host)}:</p>
         ${jobs
           .map((j) => {
-            const cmd = `Get-WinEvent -FilterHashtable @{ LogName='Application'; ProviderName='${j.provider}' } -MaxEvents 10 | Format-Table TimeCreated, Id, LevelDisplayName, Message -Wrap`;
+            // The provider comes from the agent; build a command only from a name the agent's
+            // own config validation would accept, so a copied command can't carry anything else.
+            const safe = /^[A-Za-z0-9._ -]{1,128}$/.test(j.provider || '');
+            const cmd = safe
+              ? `Get-WinEvent -FilterHashtable @{ LogName='Application'; ProviderName='${j.provider}' } -MaxEvents 10 | Format-Table TimeCreated, Id, LevelDisplayName, Message -Wrap`
+              : '';
             return `<div class="svc-hint"><strong>${esc(j.name)}</strong>, source <code>${esc(j.provider)}</code>${j.watchMode === 'polling' ? ' (checked every 10 min: live subscription unavailable)' : ''}</div>
-              <div class="log-path"><code class="wrap">${esc(cmd)}</code>${copyBtn(cmd)}</div>`;
+              ${cmd ? `<div class="log-path"><code class="wrap">${esc(cmd)}</code>${copyBtn(cmd)}</div>` : ''}`;
           })
           .join('')}
       </div>`;
