@@ -6,8 +6,10 @@ sessions across a small fleet of machines. One Rust binary, `portwatch.exe`, run
 agent also serves its own dashboard, so it keeps working when the hub is down.
 
 It's built to stay out of the way of the machines it watches. On a Windows 11 workstation the
-agent uses about 12–15 MB of RAM and about 0.2% of one CPU core while nobody has a dashboard
-open.
+agent uses about 15 MB of RAM and about 0.2% of one CPU core while nobody has a dashboard
+open; a hub with its own local agent uses about 18–21 MB. It never touches the GPU. Slow
+lookups (Windows services, network adapters, LAN device names) are cached and refreshed on a
+timer or in the background, so a normal poll doesn't wait on them.
 
 ## What it shows
 - Every listening TCP/UDP port, with owning process, command line, user, memory and uptime.
@@ -24,12 +26,27 @@ open.
   (e.g. `:7680` Delivery Optimization).
 - SSH sessions and the process tree started inside each one; AI/LLM servers and CLI agents.
 - On the hub: event history in SQLite, alerts for new wildcard binds, non-Tailscale clients,
-  crashed watched processes and Tailscale IP changes.
+  crashed watched processes and Tailscale IP changes. Alerts are also written to the Windows
+  Event Log (4001).
 - Host-only virtual adapters (Hyper-V switch, WSL, Docker, VirtualBox, VMware) are listed apart
   from LAN addresses. The hub learns each host's adapters, the ports bound to them and the
   services guests reach for 24 hours, then alerts once per new adapter, port or guest service.
   Items are keyed by adapter name and port, not IP, because these subnets change on reboot.
   A known adapter stopping or returning is recorded in History only.
+
+## Dashboard
+- Machines you run PortWatch on are shown as coloured `[NAME]` tags wherever their IP appears.
+  Hover a machine to see its Tailnet, LAN and virtual-adapter addresses. Addresses on a
+  machine's virtual adapter are marked as that adapter or one of its guests.
+- The topology map draws clients, listening ports and AI processes. Ports with live
+  connections get places first (it shows up to 14), so each client drawn has a line to what
+  it's using.
+- Times are shown in your local time zone in a readable form; hover for the exact timestamp.
+- The detail panel for a client has copy buttons for its IP, device name, MAC and Tailscale
+  name. The page pauses its 3-second refresh while you have text highlighted, so a normal
+  select-and-copy works too.
+- **Logs** opens a panel listing where this machine keeps its records (Event Log source and
+  IDs, history and audit files) with copy buttons and a ready-made `Get-WinEvent` command.
 
 ## Controls
 All actions use a two-step confirmation (checkbox plus a typed one-time code), are written to
@@ -112,8 +129,11 @@ clients need no change and cannot bypass it. It binds only while llama.cpp answe
 If llama.cpp is still on the Tailscale address, the meter serves on `fallback_port` and raises
 a `token_meter_bypass` alert. Allow the listen port in the agent's Tailscale firewall rule.
 
-- The hub dashboard gains a **Token Savings** tab when any agent reports a meter; the hub
-  fetches the meter's JSON itself, so browsers only talk to the hub.
+- The hub dashboard gains a **Token Savings** tab when any agent reports a meter. The hub
+  fetches the meter's JSON itself from the agent's own address (no redirects, size-capped), so
+  browsers only talk to the hub.
+- The meter records real traffic only. `llama-bench` and servers on other ports don't pass
+  through it, which keeps synthetic benchmark tokens out of the savings totals.
 - `http://<host>:9931/meter/ui` scoreboard; `/meter/summary`, `/meter/runs`, `/meter/status`
   JSON (Tailscale/localhost clients and allowlisted Host headers only).
 - `portwatch meter report --config agent.toml`, `portwatch meter rates [add ...]`,
@@ -124,8 +144,8 @@ a `token_meter_bypass` alert. Allow the listen port in the agent's Tailscale fir
 | Path | Contents |
 |---|---|
 | `crates/portwatch-core` | Shared types, config, delta engine, HMAC auth, classification |
-| `crates/portwatch-win` | Win32 collectors (sockets, processes, ETW, Event Log, Tailscale), process and connection control |
-| `crates/portwatch-hub` | Hub state, SQLite history, alert engine |
+| `crates/portwatch-win` | Win32 collectors (sockets, processes, services, ETW, Event Log, Tailscale, network adapters, LAN device lookup), process and connection control |
+| `crates/portwatch-hub` | Hub state, SQLite history, alert engine, virtual-adapter baseline |
 | `crates/portwatch-meter` | Optional llama.cpp token meter: proxy, ledger, pricing, `/meter` UI |
 | `crates/portwatch-cli` | `portwatch.exe`: agent and hub servers, actions, Windows service wrapper |
 | `ui/` | Embedded dashboard (vanilla JS/CSS) |
