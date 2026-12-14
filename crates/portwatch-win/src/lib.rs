@@ -83,6 +83,7 @@ pub struct WinCollector {
     svc_cache: ServicePidCache,
     phase_stats: PhaseAccumulator,
     ts_ip: TailscaleIpWatch,
+    lan_ifaces: LanIfaceCache,
     /// Host events raised outside the collector (e.g. by the token meter), emitted on the next
     /// collect as (event_type, severity, message, also_write_event_log).
     pending_host_events: Vec<(String, String, String, bool)>,
@@ -158,6 +159,37 @@ impl TailscaleIpWatch {
     }
 }
 
+/// How often LAN addresses and virtual adapters are re-read. They change only when an
+/// adapter comes or goes (WSL/Docker start, VPN, DHCP), and the read costs 1.5 to 3 ms.
+const LAN_IFACES_RECHECK_MS: i64 = 30_000;
+
+/// Cached result of `tailscale::detect_lan_and_virtual`, refreshed every 30 s.
+#[derive(Default)]
+struct LanIfaceCache {
+    checked_ms: i64,
+    lan_ips: Vec<String>,
+    virtual_ifaces: Vec<VirtualIface>,
+}
+
+impl LanIfaceCache {
+    /// Re-reads when due (or on first use, or if the clock went backwards) and returns the
+    /// cached lists.
+    fn get(
+        &mut self,
+        now_ms: i64,
+        read: impl FnOnce() -> (Vec<String>, Vec<VirtualIface>),
+    ) -> (Vec<String>, Vec<VirtualIface>) {
+        let age = now_ms - self.checked_ms;
+        if self.checked_ms == 0 || !(0..LAN_IFACES_RECHECK_MS).contains(&age) {
+            let (lan, virt) = read();
+            self.lan_ips = lan;
+            self.virtual_ifaces = virt;
+            self.checked_ms = now_ms;
+        }
+        (self.lan_ips.clone(), self.virtual_ifaces.clone())
+    }
+}
+
 /// Running per-phase timing totals for `CollectPhaseStats`.
 #[derive(Default)]
 struct PhaseAccumulator {
@@ -209,6 +241,7 @@ impl WinCollector {
             svc_cache: ServicePidCache::new(30_000),
             phase_stats: PhaseAccumulator::default(),
             ts_ip: TailscaleIpWatch::default(),
+            lan_ifaces: LanIfaceCache::default(),
             pending_host_events: Vec::new(),
             pending_rejections: Vec::new(),
             rejections_not_shown: 0,
@@ -854,7 +887,10 @@ impl WinCollector {
         let tailscale_ip = self.ts_ip.ip.clone();
 
         mark("tsIp", &mut phases);
-        let (lan_ips, virtual_ifaces) = tailscale::detect_lan_and_virtual();
+        let (lan_ips, virtual_ifaces) = self
+            .lan_ifaces
+            .get(now_ms, tailscale::detect_lan_and_virtual);
+        mark("lanIfaces", &mut phases);
         let snapshot_hash = compute_snapshot_hash(&services, &agents);
         mark("hash", &mut phases);
         phases.push(("total", t0.elapsed().as_micros() as u64));
@@ -935,6 +971,23 @@ impl WinCollector {
 #[cfg(test)]
 mod ts_ip_tests {
     use super::*;
+
+    #[test]
+    fn lan_ifaces_are_read_once_per_window() {
+        let mut c = LanIfaceCache::default();
+        let read_a = || (vec!["10.0.0.5".to_string()], Vec::new());
+        assert_eq!(c.get(1_000, read_a).0, vec!["10.0.0.5"]);
+        // Inside the window the reader is never called.
+        let cached = c.get(1_000 + LAN_IFACES_RECHECK_MS - 1, || panic!("must not re-read"));
+        assert_eq!(cached.0, vec!["10.0.0.5"]);
+        // Once due, a new adapter shows up.
+        let virt = vec![VirtualIface { name: "vEthernet (WSL)".into(), kind: "WSL".into(), addrs: Vec::new() }];
+        let fresh = c.get(1_000 + LAN_IFACES_RECHECK_MS, || (vec!["10.0.0.5".into()], virt.clone()));
+        assert_eq!(fresh.1, virt);
+        // A clock step backwards forces a re-read instead of freezing the cache.
+        let back = c.get(500, || (vec!["10.0.0.9".into()], Vec::new()));
+        assert_eq!(back.0, vec!["10.0.0.9"]);
+    }
 
     #[test]
     fn caches_ip_and_warns_on_change_and_loss() {

@@ -45,7 +45,8 @@ struct AddrRow {
     prefix_len: u8,
 }
 
-/// Fast (< 0.1 ms, zero subprocess) native Win32 list of the host's IPv4 addresses.
+/// Native Win32 list of the host's IPv4 addresses (no subprocess). Measured at 1.5 to 3 ms
+/// per call, nearly all inside `GetIpAddrTable`, so callers cache the result.
 fn local_ipv4_rows() -> Vec<AddrRow> {
     let mut size: u32 = 0;
     unsafe {
