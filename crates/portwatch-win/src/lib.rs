@@ -593,10 +593,22 @@ impl WinCollector {
             if keys.is_empty() {
                 continue;
             }
+            // Owner by pid first. TIME_WAIT sockets have no owner (pid 0), so fall back to the
+            // listener bound to this exact local address, then a wildcard listener. Matching on
+            // the port alone put llama-server's loopback TIME_WAITs (127.0.0.1:9931) under the
+            // token meter that listens on the Tailscale IP with the same port.
             let pid_suffix = format!(":{}", s.pid);
+            let exact_bind = format!("{}:{}", s.local_ip, s.local_port);
+            let binds_of = |k: &String| service_map.get(k).map(|ps| ps.entry.binds.clone()).unwrap_or_default();
             let target_key = keys
                 .iter()
-                .find(|k| k.ends_with(&pid_suffix))
+                .find(|k| s.pid != 0 && k.ends_with(&pid_suffix))
+                .or_else(|| keys.iter().find(|k| binds_of(k).iter().any(|b| *b == exact_bind)))
+                .or_else(|| {
+                    keys.iter().find(|k| {
+                        binds_of(k).iter().any(|b| b.starts_with("0.0.0.0:") || b.starts_with(":::") || b.starts_with("[::]:"))
+                    })
+                })
                 .unwrap_or(&keys[0])
                 .clone();
 
@@ -703,6 +715,7 @@ impl WinCollector {
                         .then_with(|| b.total_count.cmp(&a.total_count))
                 });
                 ps.entry.clients = rollups;
+                cap_idle_connections(&mut ps.entry.connections, MAX_IDLE_CONNECTIONS_PER_SERVICE);
 
                 if let Some(kids) = children_by_ppid.get(&ps.entry.pid) {
                     ps.entry.child_processes = kids
@@ -1066,9 +1079,58 @@ impl WinCollector {
     }
 }
 
+/// Most non-ESTABLISHED connections (TIME_WAIT and the like) kept per service in a snapshot.
+/// The service's counts and client rollups still cover every connection; only the itemised
+/// list is trimmed, so one busy port can't push a snapshot past the hub's request limit.
+pub const MAX_IDLE_CONNECTIONS_PER_SERVICE: usize = 100;
+
+/// Keeps every ESTABLISHED connection and the `max_idle` newest others, in a stable order
+/// (so the snapshot hash doesn't change just because the OS listed sockets differently).
+pub fn cap_idle_connections(conns: &mut Vec<portwatch_core::ServiceConnection>, max_idle: usize) {
+    conns.sort_by(|a, b| {
+        (b.state == "ESTABLISHED")
+            .cmp(&(a.state == "ESTABLISHED"))
+            .then_with(|| b.since_ms.cmp(&a.since_ms))
+            .then_with(|| a.remote_ip.cmp(&b.remote_ip))
+            .then_with(|| a.remote_port.cmp(&b.remote_port))
+    });
+    let established = conns.iter().take_while(|c| c.state == "ESTABLISHED").count();
+    conns.truncate(established + max_idle);
+}
+
 #[cfg(test)]
 mod ts_ip_tests {
     use super::*;
+
+    #[test]
+    fn idle_connections_are_capped_but_established_kept() {
+        let mk = |state: &str, port: u16| portwatch_core::ServiceConnection {
+            local_ip: "127.0.0.1".into(),
+            local_port: 9931,
+            remote_ip: "127.0.0.1".into(),
+            remote_port: port,
+            state: state.into(),
+            pid: 0,
+            client: portwatch_core::ClientIdentity {
+                ip: "127.0.0.1".into(),
+                display_name: String::new(),
+                is_local: true,
+                is_tailscale: false,
+                is_lan: false,
+                tailscale_peer: None,
+                ssh_user: None,
+                ssh_method: None,
+            },
+            since_ms: Some(port as i64),
+        };
+        let mut v: Vec<_> = (0..500).map(|i| mk("TIME_WAIT", 1000 + i)).collect();
+        v.push(mk("ESTABLISHED", 1));
+        v.push(mk("ESTABLISHED", 2));
+        cap_idle_connections(&mut v, 100);
+        assert_eq!(v.len(), 102);
+        assert!(v[..2].iter().all(|c| c.state == "ESTABLISHED"));
+        assert_eq!(v[2].remote_port, 1499, "newest idle connections are the ones kept");
+    }
 
     #[test]
     fn lan_ifaces_are_read_once_per_window() {
