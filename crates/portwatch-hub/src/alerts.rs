@@ -169,6 +169,16 @@ impl AlertEngine {
                 }
                 "JobOverdue" => {
                     let job = ev.process_name.as_deref().unwrap_or("job");
+                    // The agent re-reports an overdue job after a restart; the due time it
+                    // sends is the same for the whole missed spell, so one alert per spell.
+                    let due_ts = serde_json::from_str::<serde_json::Value>(&ev.detail_json)
+                        .ok()
+                        .and_then(|v| v.get("dueTs").and_then(|d| d.as_i64()));
+                    if let Some(due) = due_ts {
+                        if db.has_alert_since(&ev.host_id, "job_missed", job, due) {
+                            continue;
+                        }
+                    }
                     let title = format!("[{}] Job {job} missed its scheduled run", ev.host_id);
                     if let Some(rec) = self.emit_alert(
                         db, ev.ts, &ev.host_id, "job_missed", "warn", None, Some(job), &title, &ev.summary,
@@ -314,6 +324,27 @@ mod tests {
             summary: summary.into(),
             detail_json: "{}".into(),
         }
+    }
+
+    #[test]
+    fn a_missed_run_is_alerted_once_per_spell_even_after_a_restart() {
+        let db = HubDatabase::open_in_memory().unwrap();
+        let job = Some("agent-state-snapshot");
+        let overdue = |ts: i64, due: i64| {
+            let mut e = ev("JobOverdue", "warn", job, "agent-state-snapshot No successful run for 31h");
+            e.ts = ts;
+            e.detail_json = format!(r#"{{"job":"agent-state-snapshot","state":"overdue","dueTs":{due}}}"#);
+            e
+        };
+        // First report of the spell alerts; a fresh engine (restarted hub) seeing the same
+        // spell again, as a restarted agent would re-send it, does not.
+        let first = AlertEngine::new(&[], false).evaluate_deltas(&db, &[overdue(5_000, 4_000)], &|_, _| false);
+        assert_eq!(first.len(), 1);
+        let again = AlertEngine::new(&[], false).evaluate_deltas(&db, &[overdue(9_000, 4_000)], &|_, _| false);
+        assert!(again.is_empty(), "same spell after a restart raises nothing");
+        // A later spell (new due time after a successful run) alerts again.
+        let next = AlertEngine::new(&[], false).evaluate_deltas(&db, &[overdue(20_000, 15_000)], &|_, _| false);
+        assert_eq!(next.len(), 1);
     }
 
     #[test]

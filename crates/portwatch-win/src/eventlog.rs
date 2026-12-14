@@ -9,6 +9,8 @@ use std::path::Path;
 pub const EVENT_SOURCE_NAME: &str = "PortWatch";
 
 pub const EVENT_ID_SERVICE_LIFECYCLE: u32 = 1001;
+/// Agent-to-hub link: pushes started failing (warning) or recovered (information).
+pub const EVENT_ID_HUB_LINK: u32 = 1002;
 pub const EVENT_ID_PORT_CHANGE: u32 = 2001;
 pub const EVENT_ID_CHALLENGE_ISSUED: u32 = 3001;
 pub const EVENT_ID_PROCESS_TERMINATED: u32 = 3002;

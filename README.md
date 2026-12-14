@@ -205,7 +205,7 @@ a `token_meter_bypass` alert. Allow the listen port in the agent's Tailscale fir
 | `deploy/` | Install and verification scripts |
 
 ## Windows Event Log IDs
-1001 service lifecycle · 2001 port change · 3001 challenge issued · 3002 process terminated ·
+1001 service lifecycle · 1002 agent-to-hub link (push failing / recovered) · 2001 port change · 3001 challenge issued · 3002 process terminated ·
 3003 action blocked · 3004 connection closed · 3005 request rejected · 4001 alert triggered
 
 ## License

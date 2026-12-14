@@ -26,7 +26,9 @@ struct WatchedJobState {
 /// What changed for one job during a collect.
 pub enum JobUpdate {
     Run { job: String, run: JobRun },
-    Overdue { job: String, message: String },
+    /// `due_ts` names the overdue spell (last OK run + every + grace), which survives a
+    /// restart, so the hub can tell a repeat of an alert it already raised.
+    Overdue { job: String, message: String, due_ts: i64 },
 }
 
 pub struct JobWatchers {
@@ -82,7 +84,8 @@ impl JobWatchers {
                 out.push(JobUpdate::Run { job: name.clone(), run });
             }
             if let Some(message) = st.tracker.check_overdue(now_ms) {
-                out.push(JobUpdate::Overdue { job: name, message });
+                let due_ts = st.tracker.due_ts();
+                out.push(JobUpdate::Overdue { job: name, message, due_ts });
             }
         }
         out

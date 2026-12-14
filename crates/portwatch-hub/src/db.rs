@@ -520,6 +520,18 @@ impl HubDatabase {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// True when an alert of `rule_id` for this host and process was raised at or after `since_ts`.
+    pub fn has_alert_since(&self, host_id: &str, rule_id: &str, process_name: &str, since_ts: i64) -> bool {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM alerts WHERE host_id = ?1 AND rule_id = ?2 AND process_name = ?3 AND ts >= ?4)",
+                params![host_id, rule_id, process_name, since_ts],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    }
+
     pub fn insert_alert(
         &self,
         ts: i64,
@@ -605,6 +617,19 @@ impl HubDatabase {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+/// Acknowledges a host's open alerts of one rule, adding `note` to their detail, and
+    /// returns how many there were. Used when the condition has cleared by itself.
+    pub fn resolve_open_alerts(&self, host_id: &str, rule_id: &str, note: &str) -> usize {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .execute(
+                "UPDATE alerts SET acknowledged = 1, detail = detail || ' ' || ?3
+                 WHERE host_id = ?1 AND rule_id = ?2 AND acknowledged = 0",
+                params![host_id, rule_id, note],
+            )
+            .unwrap_or(0)
     }
 
     pub fn acknowledge_all_alerts(&self) -> Result<(), String> {

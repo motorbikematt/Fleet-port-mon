@@ -700,6 +700,7 @@ async fn run_agent_server(
         let mut hub_watching = false;
         let mut last_full_ms: i64 = 0;
         let mut last_full_hash = String::new();
+        let mut link = HubLink::default();
 
         loop {
             tokio::select! {
@@ -754,10 +755,15 @@ async fn run_agent_server(
                 if !hub_url.is_empty() && !bg_state.cfg.shared_secret.is_empty() {
                     // Full snapshot only when it carries news: first push / hub asked, the
                     // change hash moved, a hub UI is watching this host, or the 60 s refresh.
-                    let include_full = force_full_next
-                        || hub_watching
-                        || snap.snapshot_hash != last_full_hash
-                        || now_ms - last_full_ms >= FULL_SNAPSHOT_MAX_GAP_MS;
+                    // Backing off after failures: collect as usual, push later.
+                    if !link.should_attempt(now_ms) {
+                        continue;
+                    }
+                    let include_full = link.allow_full(now_ms)
+                        && (force_full_next
+                            || hub_watching
+                            || snap.snapshot_hash != last_full_hash
+                            || now_ms - last_full_ms >= FULL_SNAPSHOT_MAX_GAP_MS);
                     if include_full {
                         last_full_ms = now_ms;
                         last_full_hash = snap.snapshot_hash.clone();
@@ -782,24 +788,43 @@ async fn run_agent_server(
 
                     let secret = bg_state.cfg.shared_secret.clone();
                     let client = bg_state.hub_client.clone();
+                    let url_for_log = hub_url.clone();
                     let push_res = tokio::task::spawn_blocking(move || {
                         push_ingest_to_hub(&client, &hub_url, &secret, &payload)
                     })
                     .await
-                    .ok()
-                    .and_then(|r| r);
+                    .unwrap_or_else(|e| {
+                        Err(PushFailure { reason: format!("push task failed: {e}"), too_large: false, body_bytes: 0 })
+                    })
+                    .and_then(|ack| {
+                        if ack.ok {
+                            Ok(ack)
+                        } else {
+                            Err(PushFailure { reason: "the hub answered but did not accept the push".into(), too_large: false, body_bytes: 0 })
+                        }
+                    });
 
+                    let now_ms = now_unix_ms();
                     match push_res {
-                        Some(ack) if ack.ok => {
+                        Ok(ack) => {
                             bg_state.hub_connected.store(true, Ordering::Relaxed);
                             bg_state.push_ring.lock().unwrap().ack_up_to(ack.ack_seq);
                             force_full_next = ack.need_full_snapshot;
                             hub_watching = ack.ui_watching;
+                            if let Some(msg) = link.on_success(now_ms) {
+                                eprintln!("[PortWatch Agent] {msg}");
+                                let _ = write_windows_event("info", EVENT_ID_HUB_LINK, &msg);
+                            }
                         }
-                        _ => {
+                        Err(f) => {
                             bg_state.hub_connected.store(false, Ordering::Relaxed);
                             force_full_next = true;
                             hub_watching = false;
+                            let poll = bg_state.cfg.poll_ms as i64;
+                            if let Some(msg) = link.on_failure(now_ms, &f, poll, &url_for_log) {
+                                eprintln!("[PortWatch Agent] {msg} ({} KB sent)", f.body_bytes / 1024);
+                                let _ = write_windows_event("warn", EVENT_ID_HUB_LINK, &msg);
+                            }
                         }
                     }
                 }
@@ -842,15 +867,26 @@ async fn run_agent_server(
     .await
 }
 
+/// Why one push to the hub failed, in words fit for the Event Log.
+#[derive(Debug, Clone)]
+struct PushFailure {
+    reason: String,
+    /// The hub refused the body as too large (HTTP 413).
+    too_large: bool,
+    body_bytes: usize,
+}
+
 fn push_ingest_to_hub(
     client: &ureq::Agent,
     hub_base_url: &str,
     secret: &str,
     payload: &IngestPayload,
-) -> Option<IngestAck> {
+) -> Result<IngestAck, PushFailure> {
     let path = "/api/internal/ingest";
     let url = format!("{}{}", hub_base_url.trim_end_matches('/'), path);
-    let body = serde_json::to_vec(payload).ok()?;
+    let fail = |reason: String, too_large: bool, body_bytes: usize| PushFailure { reason, too_large, body_bytes };
+    let body = serde_json::to_vec(payload).map_err(|e| fail(format!("could not encode the snapshot: {e}"), false, 0))?;
+    let n = body.len();
     let ts_sec = now_unix_ms() / 1000;
     let nonce = generate_hex_token(12);
     let sig = sign_hmac_request(secret, "POST", path, ts_sec, &nonce, &body);
@@ -861,9 +897,118 @@ fn push_ingest_to_hub(
         .set(HEADER_PW_TS, &ts_sec.to_string())
         .set(HEADER_PW_NONCE, &nonce)
         .set(HEADER_PW_SIG, &sig)
-        .send_bytes(&body)
-        .ok()?;
-    resp.into_json::<IngestAck>().ok()
+        .send_bytes(&body);
+    match resp {
+        Ok(r) => r
+            .into_json::<IngestAck>()
+            .map_err(|e| fail(format!("the hub's reply could not be read: {e}"), false, n)),
+        Err(ureq::Error::Status(code, r)) => {
+            let detail: String = r.into_string().unwrap_or_default().chars().take(200).collect();
+            let detail = detail.trim();
+            let reason = match code {
+                413 => format!(
+                    "HTTP 413: the hub refused a {} KB snapshot as too large (its limit is 2 MB)",
+                    n / 1024
+                ),
+                401 => format!("HTTP 401: the hub rejected the signature (check that shared_secret matches the hub's): {detail}"),
+                _ if detail.is_empty() => format!("HTTP {code} from the hub"),
+                _ => format!("HTTP {code} from the hub: {detail}"),
+            };
+            Err(fail(reason, code == 413, n))
+        }
+        Err(ureq::Error::Transport(t)) => Err(fail(format!("could not reach the hub: {t}"), false, n)),
+    }
+}
+
+/// Tracks the agent's link to the hub: which failures are worth an Event Log entry, when to
+/// try again, and whether full snapshots should be held back after the hub refused one as too
+/// large. Kept free of I/O so it can be unit-tested.
+#[derive(Debug, Default)]
+struct HubLink {
+    failing_since_ms: Option<i64>,
+    failures: u32,
+    last_reason: String,
+    last_logged_ms: i64,
+    next_attempt_ms: i64,
+    skip_full_until_ms: i64,
+}
+
+const HUB_LINK_RELOG_MS: i64 = 30 * 60 * 1000;
+const HUB_LINK_MAX_BACKOFF_MS: i64 = 60_000;
+const HUB_LINK_SKIP_FULL_MS: i64 = 10 * 60 * 1000;
+
+impl HubLink {
+    fn should_attempt(&self, now_ms: i64) -> bool {
+        now_ms >= self.next_attempt_ms
+    }
+
+    fn allow_full(&self, now_ms: i64) -> bool {
+        now_ms >= self.skip_full_until_ms
+    }
+
+    /// Returns the message to log when this success ends a failing spell.
+    fn on_success(&mut self, now_ms: i64) -> Option<String> {
+        let since = self.failing_since_ms.take()?;
+        let msg = format!(
+            "Agent is reporting to the hub again after {} ({} failed attempt{}). Last error: {}",
+            fmt_duration_ms(now_ms - since),
+            self.failures,
+            if self.failures == 1 { "" } else { "s" },
+            self.last_reason
+        );
+        self.failures = 0;
+        self.next_attempt_ms = 0;
+        self.last_reason.clear();
+        Some(msg)
+    }
+
+    /// Records a failure and schedules the next attempt. Returns the message to log, if any:
+    /// on the first failure, when the reason changes, and every 30 minutes while it lasts.
+    fn on_failure(&mut self, now_ms: i64, f: &PushFailure, poll_ms: i64, hub_url: &str) -> Option<String> {
+        self.failures += 1;
+        let first = self.failing_since_ms.is_none();
+        let since = *self.failing_since_ms.get_or_insert(now_ms);
+        let backoff = (poll_ms.max(1000) << (self.failures - 1).min(6)).min(HUB_LINK_MAX_BACKOFF_MS);
+        self.next_attempt_ms = now_ms + backoff;
+        if f.too_large {
+            self.skip_full_until_ms = now_ms + HUB_LINK_SKIP_FULL_MS;
+        }
+        let changed = f.reason != self.last_reason;
+        self.last_reason = f.reason.clone();
+        if !(first || changed || now_ms - self.last_logged_ms >= HUB_LINK_RELOG_MS) {
+            return None;
+        }
+        self.last_logged_ms = now_ms;
+        let mut msg = if first {
+            format!("Agent could not report to the hub at {hub_url}: {}.", f.reason)
+        } else {
+            format!(
+                "Agent still cannot report to the hub at {hub_url} ({} failed attempts over {}): {}.",
+                self.failures,
+                fmt_duration_ms(now_ms - since),
+                f.reason
+            )
+        };
+        if f.too_large {
+            msg.push_str(" Full snapshots are held back for 10 minutes so the host stays visible; check which service lists the most connections.");
+        }
+        msg.push_str(&format!(
+            " Retrying in {} s. Logged again if the reason changes, every 30 minutes, and on recovery.",
+            backoff / 1000
+        ));
+        Some(msg)
+    }
+}
+
+fn fmt_duration_ms(ms: i64) -> String {
+    let s = (ms / 1000).max(0);
+    if s < 120 {
+        format!("{s} s")
+    } else if s < 7200 {
+        format!("{} min", s / 60)
+    } else {
+        format!("{} h {} min", s / 3600, (s % 3600) / 60)
+    }
 }
 
 async fn agent_index(
@@ -2041,6 +2186,56 @@ mod meter_target_tests {
         assert!(observed_tailnet_ipv4("http://169.254.169.254:80").is_none());
         assert!(observed_tailnet_ipv4("http://100.64.0.7@evil.example:9422").is_none());
         assert!(observed_tailnet_ipv4("https://100.64.0.7:9422").is_none());
+    }
+}
+
+#[cfg(test)]
+mod hub_link_tests {
+    use super::*;
+
+    fn fail(reason: &str, too_large: bool) -> PushFailure {
+        PushFailure { reason: reason.into(), too_large, body_bytes: 4_000_000 }
+    }
+
+    #[test]
+    fn logs_first_failure_then_only_on_change_or_every_30_min() {
+        let mut l = HubLink::default();
+        let t0 = 1_000_000;
+        let m = l.on_failure(t0, &fail("could not reach the hub", false), 2000, "http://hub:9430");
+        assert!(m.unwrap().starts_with("Agent could not report to the hub at http://hub:9430"));
+        assert!(l.on_failure(t0 + 5_000, &fail("could not reach the hub", false), 2000, "u").is_none());
+        let changed = l.on_failure(t0 + 9_000, &fail("HTTP 500 from the hub", false), 2000, "u").unwrap();
+        assert!(changed.contains("still cannot report") && changed.contains("3 failed attempts"));
+        assert!(l.on_failure(t0 + 60_000, &fail("HTTP 500 from the hub", false), 2000, "u").is_none());
+        assert!(l.on_failure(t0 + 9_000 + HUB_LINK_RELOG_MS, &fail("HTTP 500 from the hub", false), 2000, "u").is_some());
+        let rec = l.on_success(t0 + 9_000 + HUB_LINK_RELOG_MS + 1_000).unwrap();
+        assert!(rec.contains("again after 30 min (5 failed attempts)") && rec.contains("HTTP 500"));
+        assert!(l.on_success(t0 + HUB_LINK_RELOG_MS * 2).is_none(), "a steady link logs nothing");
+    }
+
+    #[test]
+    fn backs_off_exponentially_to_a_minute_and_resets_on_success() {
+        let mut l = HubLink::default();
+        let mut gaps = Vec::new();
+        for i in 0..9 {
+            let now = i * 100_000;
+            l.on_failure(now, &fail("x", false), 2000, "u");
+            gaps.push(l.next_attempt_ms - now);
+        }
+        assert_eq!(&gaps[..7], &[2000, 4000, 8000, 16000, 32000, 60000, 60000]);
+        assert!(!l.should_attempt(800_000 + 59_999) && l.should_attempt(800_000 + 60_000));
+        l.on_success(900_000);
+        assert!(l.should_attempt(900_000));
+    }
+
+    #[test]
+    fn too_large_holds_back_full_snapshots_for_ten_minutes() {
+        let mut l = HubLink::default();
+        assert!(l.allow_full(0));
+        let m = l.on_failure(1_000, &fail("HTTP 413", true), 2000, "u").unwrap();
+        assert!(m.contains("held back for 10 minutes"));
+        assert!(!l.allow_full(1_000 + HUB_LINK_SKIP_FULL_MS - 1));
+        assert!(l.allow_full(1_000 + HUB_LINK_SKIP_FULL_MS));
     }
 }
 

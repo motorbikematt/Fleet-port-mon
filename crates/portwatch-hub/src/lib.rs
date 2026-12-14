@@ -206,6 +206,10 @@ impl HubService {
         let payload_seq = payload.seq;
         let mut guard = self.hosts.write().unwrap();
         let mut need_full = false;
+        // A host back after an outage, or seen for the first time since this hub started (the
+        // hub forgets which hosts it alerted about when it restarts): its heartbeat alerts have
+        // cleared by themselves.
+        let returning = guard.get(&payload.host_id).map_or(true, |r| r.offline_alerted);
 
         match guard.get_mut(&payload.host_id) {
             Some(rec) => {
@@ -264,6 +268,14 @@ impl HubService {
         let ui_watching = guard
             .get(&host_id_for_ack)
             .is_some_and(|r| now_ms - r.last_ui_view_ms <= UI_WATCH_WINDOW_MS);
+        drop(guard);
+        if returning {
+            self.db.resolve_open_alerts(
+                &host_id_for_ack,
+                "host_heartbeat_lost",
+                "Resolved automatically: the host reported again.",
+            );
+        }
 
         IngestAck {
             ok: true,
@@ -540,5 +552,31 @@ mod tests {
             .trust_port("HostB", 18888, "python.exe", 3000)
             .unwrap();
         assert_eq!(hub.db.unacked_alert_count(), 0);
+    }
+
+    #[test]
+    fn a_host_reporting_again_clears_its_heartbeat_alerts_only() {
+        let hub = HubService::new_in_memory("HostA".into(), "secret1234567890".into(), &[]).unwrap();
+        // Left open by an earlier hub run: one heartbeat alert, one unrelated alert.
+        hub.db.insert_alert(1_000, "HostB", "host_heartbeat_lost", "critical", None, None, "lost", "d").unwrap();
+        hub.db.insert_alert(1_000, "HostB", "watched_process_crash", "warn", None, Some("x.exe"), "crash", "d").unwrap();
+        let payload = || IngestPayload {
+            host_id: "HostB".into(),
+            hostname: "HostB".into(),
+            boot_id: "boot-1".into(),
+            seq: 1,
+            tailscale_ip: Some("100.64.0.2".into()),
+            agent_port: 9422,
+            os_info: "Win11".into(),
+            collector_mode: "win32+etw".into(),
+            self_mem_mb: 5.2,
+            snapshot_hash: "abc".into(),
+            deltas: Vec::new(),
+            full_snapshot: None,
+        };
+        hub.ingest_remote(payload(), "100.64.0.2");
+        assert_eq!(hub.db.unacked_alert_count(), 1, "only the heartbeat alert is resolved");
+        let open = hub.db.list_alerts(true, 10).unwrap();
+        assert!(open.iter().all(|a| a.rule_id != "host_heartbeat_lost"));
     }
 }

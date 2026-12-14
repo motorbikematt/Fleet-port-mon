@@ -355,10 +355,10 @@ impl WinCollector {
                 .to_string();
                 ev
             }
-            JobUpdate::Overdue { job, message } => {
+            JobUpdate::Overdue { job, message, due_ts } => {
                 let mut ev = self.delta_engine.host_event(now_unix_ms(), "JobOverdue", "warn", message);
                 ev.process_name = Some(job.clone());
-                ev.detail_json = serde_json::json!({ "job": job, "state": "overdue" }).to_string();
+                ev.detail_json = serde_json::json!({ "job": job, "state": "overdue", "dueTs": due_ts }).to_string();
                 ev
             }
         }

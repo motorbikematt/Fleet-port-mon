@@ -114,7 +114,8 @@ impl Shared {
             if found.is_some() {
                 return None;
             }
-            if !(0..FOUND_TTL_MS).contains(&(now_ms - e.looked_up_ms)) {
+            let age = now_ms - e.looked_up_ms;
+            if age >= FOUND_TTL_MS || age < -CLOCK_STEP_BACK_MS {
                 return None;
             }
             found = Some(d);
@@ -166,7 +167,10 @@ impl LanDeviceCache {
         let (mut current, due) = match sh.entries.get(ip) {
             Some(e) => {
                 let ttl = if e.device.is_some() { FOUND_TTL_MS } else { EMPTY_TTL_MS };
-                (e.device.clone(), !(0..ttl).contains(&(now_ms - e.looked_up_ms)))
+                // An entry stamped slightly after the caller's `now` (the worker read the
+                // clock later) is fresh, not stale; only a real backwards clock step re-queues.
+                let age = now_ms - e.looked_up_ms;
+                (e.device.clone(), age >= ttl || age < -CLOCK_STEP_BACK_MS)
             }
             None => (None, true),
         };
@@ -191,6 +195,10 @@ impl Default for LanDeviceCache {
         Self::new()
     }
 }
+
+/// How far an entry may be stamped ahead of the caller's clock before it counts as a
+/// backwards clock step (and is looked up again).
+const CLOCK_STEP_BACK_MS: i64 = 60_000;
 
 fn worker(rx: Receiver<String>, shared: Arc<Mutex<Shared>>, look: LookupFn) {
     while let Ok(ip) = rx.recv() {
@@ -551,6 +559,10 @@ mod tests {
         assert_eq!(cache.get("192.0.2.50", now).unwrap().name.as_deref(), Some("desk-pc"));
         assert!(cache.get("192.0.2.51", now).is_none(), "a miss is cached too");
         assert!(shared.lock().unwrap().queued.is_empty(), "fresh entries are not re-queued");
+
+        // An entry stamped after the caller's clock reading is still fresh.
+        assert!(cache.get("192.0.2.50", now - 5).is_some());
+        assert!(shared.lock().unwrap().queued.is_empty(), "small skew does not re-queue");
 
         drop(cache);
         handle.join().unwrap();
